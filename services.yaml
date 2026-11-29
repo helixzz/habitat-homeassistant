@@ -43,3 +43,49 @@ diagnose_panel_bindings:
 
     本地可检测的症状：面板所属的网关上找不到它的按键分组，而另一台网关上却有。命中时会在
     日志里给出明确的警告与设备编号，修复方式见仓库 GATEWAY.md 第 4 节。
+
+sync_cloud_metadata:
+  name: 从云端同步房间、设备名与标签
+  description: >-
+    使用栖息地云端（或已缓存的云端元数据）为设备自动创建/分配房间（Area）、补齐真实设备名
+    并按品类追加 HA 标签。
+
+    默认严格遵循「只补空白、绝不覆盖手动设置」原则：只要设备已手动分房、改过设备名或改过其下
+    任意实体名，均自动跳过；标签仅做增量追加，不删用户自定义标签；永远不改 entity_id/unique_id。
+    建议老用户首次使用先勾选 dry_run 演练预览。
+  fields:
+    dry_run:
+      name: 仅演练预览（不实际修改）
+      description: 勾选后只在日志里输出预计变更和跳过数量，不改动 HA 注册表。
+      required: false
+      default: false
+      selector:
+        boolean:
+    overwrite_area:
+      name: 强制覆盖已有房间
+      description: 谨慎勾选：默认 false（只为未分房间的设备分配区域）。
+      required: false
+      default: false
+      selector:
+        boolean:
+    overwrite_name:
+      name: 强制覆盖已手动命名的设备
+      description: 谨慎勾选：默认 false（跳过你手动改过设备名或实体名的设备）。
+      required: false
+      default: false
+      selector:
+        boolean:
+    apply_labels:
+      name: 追加设备品类标签
+      description: 按云端品类（色温灯、普通灯、电动窗帘、五合一面板等）增量追加 HA 标签。
+      required: false
+      default: true
+      selector:
+        boolean:
+    refresh_from_cloud:
+      name: 同步前刷新云端数据
+      description: 若当前处于云端登录状态则先拉取最新列表；未登录或关闭时使用上次本地缓存的元数据。
+      required: false
+      default: true
+      selector:
+        boolean:

@@ -40,7 +40,13 @@ class HabitatAPI:
         else:
             self.base_url = f"http://{host}:{port}"
 
-    async def _request(self, endpoint: str, params: dict) -> dict:
+    async def _request(
+        self,
+        endpoint: str,
+        params: dict,
+        *,
+        timeout: aiohttp.ClientTimeout | None = None,
+    ) -> dict:
         """Make request to gateway. Returns dict with 'code' and optional 'params'/'message'.
         On network/timeout errors returns {'code': 500, 'message': str}.
         On gateway business error returns response as-is (code != 200)."""
@@ -55,7 +61,7 @@ class HabitatAPI:
         }
         _LOGGER.debug("Request to %s: %s", url, data)
         try:
-            async with aiohttp.ClientSession(timeout=DEFAULT_TIMEOUT) as session:
+            async with aiohttp.ClientSession(timeout=timeout or DEFAULT_TIMEOUT) as session:
                 async with session.post(
                     url, json=data, headers={"Content-Type": "application/json"}
                 ) as response:
@@ -87,7 +93,12 @@ class HabitatAPI:
         )
 
     async def set_device_attribute(
-        self, device_uid: str, attr_name: str, value
+        self,
+        device_uid: str,
+        attr_name: str,
+        value,
+        *,
+        timeout: aiohttp.ClientTimeout | None = None,
     ) -> bool:
         """Set device attribute. Gateway expects device payload under top-level 'params'."""
         params = {
@@ -97,7 +108,7 @@ class HabitatAPI:
                 "dev_attr": {"name": attr_name, "value": value},
             }
         }
-        result = await self._request("/gateway/setDeviceAttribute", params)
+        result = await self._request("/gateway/setDeviceAttribute", params, timeout=timeout)
         return result.get("code") == 200
 
     async def get_groups(self) -> list:
@@ -130,42 +141,54 @@ class HabitatAPI:
         state: int = None,
         level: int = None,
         color_temp: int = None,
+        *,
+        timeout: aiohttp.ClientTimeout | None = None,
     ) -> bool:
         """Control light device."""
         if state is not None:
-            if not await self.set_device_attribute(device_uid, "state", state):
+            if not await self.set_device_attribute(device_uid, "state", state, timeout=timeout):
                 return False
         if level is not None:
-            if not await self.set_device_attribute(device_uid, "level", level):
+            if not await self.set_device_attribute(device_uid, "level", level, timeout=timeout):
                 return False
         if color_temp is not None:
             if not await self.set_device_attribute(
-                device_uid, "colorTemp", color_temp
+                device_uid, "colorTemp", color_temp, timeout=timeout
             ):
                 return False
         return True
 
     async def set_switch(
-        self, device_uid: str, state: int, switch_index: int = 0
+        self,
+        device_uid: str,
+        state: int,
+        switch_index: int = 0,
+        *,
+        timeout: aiohttp.ClientTimeout | None = None,
     ) -> bool:
         """Control switch device."""
         attr_name = (
             f"state{switch_index}" if switch_index > 0 else "state0"
         )
-        return await self.set_device_attribute(device_uid, attr_name, state)
+        return await self.set_device_attribute(device_uid, attr_name, state, timeout=timeout)
 
     async def set_cover(
-        self, device_uid: str, state: int = None, level: int = None
+        self,
+        device_uid: str,
+        state: int = None,
+        level: int = None,
+        *,
+        timeout: aiohttp.ClientTimeout | None = None,
     ) -> bool:
         """Control cover (curtain) device."""
         if state is not None:
             if not await self.set_device_attribute(
-                device_uid, "curtainState", state
+                device_uid, "curtainState", state, timeout=timeout
             ):
                 return False
         if level is not None:
             if not await self.set_device_attribute(
-                device_uid, "curtainLevel", level
+                device_uid, "curtainLevel", level, timeout=timeout
             ):
                 return False
         return True

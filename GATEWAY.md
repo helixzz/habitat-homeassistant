@@ -293,6 +293,22 @@ curl -s -X POST http://<网关IP>/gateway/setDeviceAttribute \
 
 设备自带的 `product_manual_url` 指向产品手册 PDF，单位与换算都以它为准。
 
+### 7.5 云端控制接口（双链路回退已接入）与地暖说明
+
+当本地网关控制超时/失败且启用了双控制链路时，集成按以下已验证的云端接口回退：
+
+| 品类 | 云端 POST 路径 | 属性与换算 |
+|---|---|---|
+| 色温灯 / 普通灯（`LI01`/`LI02`） | `/app-apis/device/v1/lamp/colorTemperature/state_command` | `state`: `"1"` / `"0"`（`LI02` 虽以 `state1`/`state6` 上报，写入仍用 `state`） |
+| 色温灯亮度 | `/app-apis/device/v1/lamp/colorTemperature/levelMixColorTemp_command` | `levelMixColorTemp` & `current_value`: `"1"`–`"100"`（由本地 `0–255` 换算） |
+| 窗帘开关/停 | `/app-apis/device/v1/curtain/state_command` | `state`: `"1"`开 / `"0"`关 / `"2"`停 |
+| 窗帘位置 | `/app-apis/device/v1/curtain/level_command` | `level`: `"0"`–`"255"`（与网关 `curtainLevel` 一致） |
+| 空调开关/温度/风速 | `/app-apis/device/v1/airConditioning/aircond_{state,temp,fanLevel}_command` | 温度 ×10；风速 `"1"`–`"6"`，自动 `"11"` |
+| 新风开关/风速/湿度 | `/app-apis/device/v1/newWind/state_command`；`NewWind/fanLevel_command`；`NewWind/setHumi_command` | ⚠️ 大小写敏感；湿度传整数 ×10 |
+
+- **单会话注意**：同一手机号在手机 App 和 HA 同时登录会互踢；长期用云端水处理器或双链路建议在 App 里为 HA 添加一个独立家庭成员账号。
+- **地暖（`UH01` / `8DO`）**：云端记录包含两个 `control_cd=3` 属性：`homeFloorheatState`（地暖全局开关）与 `anti_freeze_state`（地暖低温防冻开关）。集成目前只读暴露这两个状态（本地 `homeFloorheatState` + 云端 `anti_freeze_state`），因云端写接口路径尚未抓包验证，暂不猜测写入。
+
 ---
 
 ## 8. 调试方法
