@@ -17,18 +17,22 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .const import (
     BIND_RELAY_LIST_ATTR,
-    CONF_CLOUD_ENABLED,
-    CONF_CLOUD_HOME_ID,
-    CONF_CLOUD_POLL_INTERVAL,
-    CONF_CLOUD_TOKEN,
-    DEFAULT_CLOUD_POLL_INTERVAL,
     BIND_RELAY_LIST_NONE,
+    CONF_CLOUD_ENABLED,
+    CONF_CLOUD_FALLBACK,
+    CONF_CLOUD_HOME_ID,
+    CONF_CLOUD_METADATA,
+    CONF_CLOUD_POLL_INTERVAL,
+    CONF_CLOUD_SYNC_LABELS,
+    CONF_CLOUD_SYNC_METADATA,
+    CONF_CLOUD_TOKEN,
     CONF_CURTAIN_DIR_OVERRIDES,
     CONF_CURTAIN_DIR_WATCHDOG,
     CONF_DECOUPLE_PANEL_BUTTONS,
     CONF_POLL_INTERVAL,
     CURTAIN_DIR_ATTR,
     DECOUPLE_DELAY,
+    DEFAULT_CLOUD_POLL_INTERVAL,
     DEFAULT_POLL_INTERVAL,
     DEFAULT_PORT,
     DOMAIN,
@@ -36,10 +40,13 @@ from .const import (
     SERVICE_DIAGNOSE_PANEL_BINDINGS,
     SERVICE_REAPPLY_CURTAIN_DIR,
     SERVICE_REAPPLY_PANEL_DECOUPLE,
+    SERVICE_SYNC_CLOUD_METADATA,
     SWITCH_MODELS,
 )
 from .api import HabitatAPI
 from .cloud import HabitatCloudAPI, HabitatCloudCoordinator
+from .control import HabitatControlRouter
+from .metadata import async_apply_cloud_metadata
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -52,6 +59,16 @@ NEW_DEVICE_RELOAD_COOLDOWN = 300.0
 SERVICE_REAPPLY_SCHEMA = vol.Schema(
     {
         vol.Optional("device_uid"): cv.string,
+    }
+)
+
+SERVICE_SYNC_METADATA_SCHEMA = vol.Schema(
+    {
+        vol.Optional("overwrite_area", default=False): cv.boolean,
+        vol.Optional("overwrite_name", default=False): cv.boolean,
+        vol.Optional("apply_labels", default=True): cv.boolean,
+        vol.Optional("dry_run", default=False): cv.boolean,
+        vol.Optional("refresh_from_cloud", default=True): cv.boolean,
     }
 )
 
@@ -475,6 +492,57 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
 
     hass.data.setdefault(DOMAIN, {})
+
+    # 云端设备（网关看不到的水处理器，以及全屋元数据与双链路云端回退）
+    cloud_coordinator = await _async_setup_cloud(hass, entry)
+
+    # 合并元数据：优先用云端最新拉取的结果，没有时回退到上次缓存在 options 里的元数据
+    # （这样即使用户后来退出云端登录以避免与手机 App 互踢，已导入的房间和设备名也继续保留）
+    options = entry.options or {}
+    cached_metadata = options.get(CONF_CLOUD_METADATA) or {}
+    cloud_metadata = (
+        cloud_coordinator.metadata
+        if cloud_coordinator is not None and cloud_coordinator.metadata
+        else cached_metadata
+    )
+    if (
+        cloud_coordinator is not None
+        and cloud_coordinator.metadata
+        and cloud_coordinator.metadata.get("devices") != (cached_metadata.get("devices") if isinstance(cached_metadata, dict) else None)
+    ):
+        updated_options = dict(options)
+        updated_options[CONF_CLOUD_METADATA] = cloud_coordinator.metadata
+        hass.config_entries.async_update_entry(entry, options=updated_options)
+
+    # 纯本地模式下也尽量识别「只控智能灯（组成员不含自己）」的面板，避免把常火继电器开关暴露出来
+    panels_smart_only: set[str] = set()
+    try:
+        groups_by_gw = await _collect_groups_by_gateway(apis_by_uid, primary_uid, api)
+        idx_by_gw = {gw: _index_groups_by_owner(gs) for gw, gs in groups_by_gw.items()}
+        for device in coordinator.data or []:
+            uid = device.get("deviceUid") or ""
+            if not uid or device.get("model") not in SWITCH_MODELS:
+                continue
+            gw = device.get("childGatewayId") or primary_uid
+            own_groups = (idx_by_gw.get(gw) or {}).get(uid) or []
+            if own_groups and not any(uid in _group_member_uids(g) for g in own_groups):
+                panels_smart_only.add(uid)
+    except Exception:  # noqa: BLE001 - 分组读取失败不应阻塞启动
+        _LOGGER.debug("启动阶段读取分组以识别智能灯面板失败，跳过")
+
+    # 双控制链路路由器（本地优先，失败自动快速回退云端）
+    control_router = HabitatControlRouter(
+        apis_by_uid=apis_by_uid,
+        primary_uid=primary_uid,
+        default_api=api,
+        local_coordinator=coordinator,
+        cloud_api=cloud_coordinator.api if cloud_coordinator is not None else None,
+        cloud_coordinator=cloud_coordinator,
+        cached_metadata=cloud_metadata,
+        fallback_enabled=bool(options.get(CONF_CLOUD_FALLBACK, True))
+        and bool(options.get(CONF_CLOUD_ENABLED, False)),
+    )
+
     hass.data[DOMAIN][entry.entry_id] = {
         "api": api,
         "apis_by_uid": apis_by_uid,
@@ -482,24 +550,45 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "coordinator": coordinator,
         "gateway_device_id": gateway_device.id,
         "gateway_identifier": entry.entry_id,
+        "cloud_coordinator": cloud_coordinator,
+        "cloud_metadata": cloud_metadata,
+        "panels_smart_only": panels_smart_only,
+        "control_router": control_router,
     }
 
-    # 云端设备（网关看不到的，如水处理器）：必须在平台加载前就绪
-    cloud_coordinator = await _async_setup_cloud(hass, entry)
     if cloud_coordinator is not None:
-        hass.data[DOMAIN][entry.entry_id]["cloud_coordinator"] = cloud_coordinator
         # 与网关协调器同样的坑：没有监听者就不会继续轮询
+        @callback
+        def _async_on_cloud_update() -> None:
+            if cloud_coordinator.metadata:
+                hass.data[DOMAIN][entry.entry_id]["cloud_metadata"] = cloud_coordinator.metadata
+                control_router.update_cached_metadata(cloud_coordinator.metadata)
+
         entry.async_on_unload(
-            cloud_coordinator.async_add_listener(lambda: None)
+            cloud_coordinator.async_add_listener(_async_on_cloud_update)
         )
         if cloud_coordinator.data:
             _LOGGER.info(
-                "云端设备 %s 台：%s",
+                "云端同步 %s 条记录（%s 台物理设备）",
                 len(cloud_coordinator.data),
-                ", ".join(d.get("name", "?") for d in cloud_coordinator.data),
+                len(cloud_coordinator.devices_by_uid),
             )
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    # 平台加载后，若已有云端元数据且未关闭自动同步，则执行一次「只补空白、绝不覆盖手动设置」的同步
+    if cloud_metadata and options.get(CONF_CLOUD_SYNC_METADATA, True):
+        hass.async_create_task(
+            async_apply_cloud_metadata(
+                hass,
+                entry,
+                cloud_metadata,
+                overwrite_area=False,
+                overwrite_name=False,
+                apply_labels=bool(options.get(CONF_CLOUD_SYNC_LABELS, True)),
+                dry_run=False,
+            )
+        )
 
     # ⚠️ 必须保留一个监听者，否则协调器只刷新一次就永久停摆。
     # DataUpdateCoordinator._async_refresh() 的 finally 分支是：
@@ -601,6 +690,54 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             _async_diagnose_service,
         )
 
+    async def _async_sync_metadata_service(call: ServiceCall) -> None:
+        """手动用云端数据同步设备房间、名称与标签（默认只补空白，绝不覆盖手动设置；支持 dry_run）。"""
+        overwrite_area = bool(call.data.get("overwrite_area", False))
+        overwrite_name = bool(call.data.get("overwrite_name", False))
+        apply_labels = bool(call.data.get("apply_labels", True))
+        dry_run = bool(call.data.get("dry_run", False))
+        refresh_from_cloud = bool(call.data.get("refresh_from_cloud", True))
+
+        for config_entry in hass.config_entries.async_entries(DOMAIN):
+            entry_data = (hass.data.get(DOMAIN) or {}).get(config_entry.entry_id) or {}
+            cc = entry_data.get("cloud_coordinator")
+            meta = entry_data.get("cloud_metadata") or (config_entry.options or {}).get(CONF_CLOUD_METADATA) or {}
+            if refresh_from_cloud and cc is not None:
+                try:
+                    await cc.async_refresh()
+                    if cc.metadata:
+                        meta = cc.metadata
+                        entry_data["cloud_metadata"] = meta
+                        router = entry_data.get("control_router")
+                        if router is not None:
+                            router.update_cached_metadata(meta)
+                        if not dry_run:
+                            opts = dict(config_entry.options or {})
+                            opts[CONF_CLOUD_METADATA] = meta
+                            hass.config_entries.async_update_entry(config_entry, options=opts)
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.warning("同步前刷新云端失败，将改用本地缓存元数据：%s", err)
+            if not meta or not meta.get("devices"):
+                _LOGGER.warning("条目 %s 尚无云端元数据，请先在集成选项中登录一次云端账号", config_entry.title)
+                continue
+            await async_apply_cloud_metadata(
+                hass,
+                config_entry,
+                meta,
+                overwrite_area=overwrite_area,
+                overwrite_name=overwrite_name,
+                apply_labels=apply_labels,
+                dry_run=dry_run,
+            )
+
+    if not hass.services.has_service(DOMAIN, SERVICE_SYNC_CLOUD_METADATA):
+        hass.services.async_register(
+            DOMAIN,
+            SERVICE_SYNC_CLOUD_METADATA,
+            _async_sync_metadata_service,
+            schema=SERVICE_SYNC_METADATA_SCHEMA,
+        )
+
     return True
 
 
@@ -614,4 +751,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         coordinator = data.get("coordinator")
         if coordinator is not None:
             await coordinator.async_shutdown()
+        cloud_coordinator = data.get("cloud_coordinator")
+        if cloud_coordinator is not None:
+            await cloud_coordinator.async_shutdown()
     return unload_ok

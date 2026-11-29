@@ -1,5 +1,7 @@
 """Config flow for 栖息地智能家庭."""
 
+from __future__ import annotations
+
 import logging
 from typing import Any
 
@@ -17,9 +19,13 @@ from .cloud import HabitatCloudAPI, HabitatCloudError
 from .const import (
     CLOUD_POLL_INTERVAL_CHOICES,
     CONF_CLOUD_ENABLED,
+    CONF_CLOUD_FALLBACK,
     CONF_CLOUD_HOME_ID,
+    CONF_CLOUD_METADATA,
     CONF_CLOUD_MOBILE,
     CONF_CLOUD_POLL_INTERVAL,
+    CONF_CLOUD_SYNC_LABELS,
+    CONF_CLOUD_SYNC_METADATA,
     CONF_CLOUD_TOKEN,
     CONF_CURTAIN_DIR_OVERRIDES,
     CONF_CURTAIN_DIR_WATCHDOG,
@@ -106,7 +112,12 @@ def _cloud_options_from_input(
     user_input: dict[str, Any],
     current_options: dict[str, Any],
 ) -> dict[str, Any]:
-    """云端账号相关选项。关闭时清掉 token，避免留着无效凭据。"""
+    """云端账号相关选项。
+
+    关闭云端登录时只清掉 token/home_id，**保留已缓存的 CONF_CLOUD_METADATA** ——
+    这样用户做完一次性房间/名称导入后就可以退出云端（避免和手机 App 抢登录），
+    纯本地运行时房间、名称和普通灯通道映射依然有效。
+    """
     enabled = bool(
         user_input.get(CONF_CLOUD_ENABLED, current_options.get(CONF_CLOUD_ENABLED, False))
     )
@@ -125,6 +136,26 @@ def _cloud_options_from_input(
         CONF_CLOUD_MOBILE: mobile,
         CONF_CLOUD_TOKEN: token,
         CONF_CLOUD_HOME_ID: home_id,
+        CONF_CLOUD_SYNC_METADATA: bool(
+            user_input.get(
+                CONF_CLOUD_SYNC_METADATA,
+                current_options.get(CONF_CLOUD_SYNC_METADATA, True),
+            )
+        ),
+        CONF_CLOUD_SYNC_LABELS: bool(
+            user_input.get(
+                CONF_CLOUD_SYNC_LABELS,
+                current_options.get(CONF_CLOUD_SYNC_LABELS, True),
+            )
+        ),
+        CONF_CLOUD_FALLBACK: bool(
+            user_input.get(
+                CONF_CLOUD_FALLBACK,
+                current_options.get(CONF_CLOUD_FALLBACK, True),
+            )
+        ),
+        # 原样保留已缓存的元数据，支持「一次性导入后退登纯本地运行」
+        CONF_CLOUD_METADATA: dict(current_options.get(CONF_CLOUD_METADATA) or {}),
         CONF_CLOUD_POLL_INTERVAL: _coerce_cloud_interval(
             user_input.get(
                 CONF_CLOUD_POLL_INTERVAL,
@@ -354,11 +385,13 @@ class HabitatOptionsFlow(config_entries.OptionsFlow):
     ) -> FlowResult:
         """保存选项；若勾选了「登录云端账号」，则先发验证码再进入验证码步骤。"""
         if not user_input.get("cloud_login"):
+            self.hass.config_entries.async_schedule_reload(self.config_entry.entry_id)
             return self.async_create_entry(title="", data=options_data)
 
         mobile = str(options_data.get(CONF_CLOUD_MOBILE) or "").strip()
         if not mobile:
             # 没填手机号就没法登录，先保存其余选项
+            self.hass.config_entries.async_schedule_reload(self.config_entry.entry_id)
             return self.async_create_entry(title="", data=options_data)
 
         api = HabitatCloudAPI(async_get_clientsession(self.hass))
@@ -366,6 +399,7 @@ class HabitatOptionsFlow(config_entries.OptionsFlow):
             await api.async_request_sms_code(mobile)
         except HabitatCloudError as err:
             _LOGGER.warning("请求云端短信验证码失败：%s", err)
+            self.hass.config_entries.async_schedule_reload(self.config_entry.entry_id)
             return self.async_create_entry(title="", data=options_data)
 
         self._pending_options = options_data
@@ -390,6 +424,7 @@ class HabitatOptionsFlow(config_entries.OptionsFlow):
                 options[CONF_CLOUD_HOME_ID] = api.home_id
                 options[CONF_CLOUD_ENABLED] = True
                 options[CONF_CLOUD_MOBILE] = self._cloud_mobile
+                self.hass.config_entries.async_schedule_reload(self.config_entry.entry_id)
                 return self.async_create_entry(title="", data=options)
 
         return self.async_show_form(
@@ -448,8 +483,8 @@ class HabitatOptionsFlow(config_entries.OptionsFlow):
             ): vol.In(POLL_INTERVAL_CHOICES),
         }
 
-        # 云端账号：用于「网关看不到」的设备（四合一水处理器）。
-        # 登录只有短信验证码一种方式，且没有刷新接口 —— 过期需重新登录。
+        # 云端账号：用于「网关看不到」的设备（四合一水处理器）、自动同步房间/名称/标签、
+        # 以及本地控制失败时的云端快速回退。
         cloud_fields = {
             vol.Optional(
                 CONF_CLOUD_ENABLED,
@@ -460,6 +495,18 @@ class HabitatOptionsFlow(config_entries.OptionsFlow):
                 default=str(opts.get(CONF_CLOUD_MOBILE, "")),
             ): str,
             vol.Optional("cloud_login", default=False): bool,
+            vol.Optional(
+                CONF_CLOUD_SYNC_METADATA,
+                default=bool(opts.get(CONF_CLOUD_SYNC_METADATA, True)),
+            ): bool,
+            vol.Optional(
+                CONF_CLOUD_SYNC_LABELS,
+                default=bool(opts.get(CONF_CLOUD_SYNC_LABELS, True)),
+            ): bool,
+            vol.Optional(
+                CONF_CLOUD_FALLBACK,
+                default=bool(opts.get(CONF_CLOUD_FALLBACK, True)),
+            ): bool,
             vol.Optional(
                 CONF_CLOUD_POLL_INTERVAL,
                 default=_coerce_cloud_interval(
@@ -480,13 +527,12 @@ class HabitatOptionsFlow(config_entries.OptionsFlow):
             if user_input is not None:
                 new_data = _main_gateway_data_from_input(user_input, data)
                 self.hass.config_entries.async_update_entry(entry, data=new_data)
-                self.hass.config_entries.async_schedule_reload(entry.entry_id)
                 options_data = _options_data_from_input(user_input, list(inverted), opts)
                 return await self._async_save_or_login(options_data, user_input)
             return self.async_show_form(
                 step_id="init",
                 data_schema=vol.Schema(schema),
-                description_placeholders={"msg": "当前未发现窗帘设备。上方可修改主网关连接（主机/IP、端口、UID、key、密码）；下方可配置子网关。主机建议填主机名或 DHCP 保留名。「poll_interval」= 状态轮询间隔（秒，默认 15）：网关没有推送接口，物理开关/面板/栖息地 App 的变更只能靠轮询发现，间隔越短越及时（设备列表约 85 KB/次）。第二个勾选 = 自动解除「按键不该切继电器」的面板上的本地继电器绑定。机制：按键默认直接吸合自己的继电器（会切断灯控器供电），写空 `bindRelayList` 后改为只发 Zigbee 组播控制智能灯。**安全前提**：该面板所属网关上必须已存在它的按键分组，否则写空会让按键失去全部输出（哑键）—— 集成现在会先检查这一点，不满足就跳过并告警。默认关闭。"},
+                description_placeholders={"msg": "当前未发现窗帘设备。上方可修改主网关连接（主机/IP、端口、UID、key、密码）；下方可配置云端账号（用于水处理器、自动同步房间/名称/标签，以及双链路云端回退）与子网关。云端同步默认严格不覆盖你已手动设置过的房间与名称。"},
             )
         def key_for(uid: str, name: str) -> str:
             return f"反向 - {name} ({uid[-8:]})"
@@ -502,7 +548,6 @@ class HabitatOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             new_data = _main_gateway_data_from_input(user_input, data)
             self.hass.config_entries.async_update_entry(entry, data=new_data)
-            self.hass.config_entries.async_schedule_reload(entry.entry_id)
             inverted_cover_uids = [
                 uid for uid, name in covers
                 if user_input.get(key_for(uid, name), False)

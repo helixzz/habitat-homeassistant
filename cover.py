@@ -19,7 +19,9 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .api import HabitatAPI
 from .const import DOMAIN, COVER_MODELS
+from .control import HabitatControlRouter
 from .helpers import HabitatAvailabilityMixin
+from .metadata import resolve_device_area, resolve_device_name
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -36,26 +38,47 @@ async def async_setup_entry(
     default_api: HabitatAPI = data["api"]
     coordinator: DataUpdateCoordinator = data["coordinator"]
     gateway_device_id: str = data["gateway_device_id"]
+    control_router: HabitatControlRouter | None = data.get("control_router")
+    metadata: dict[str, Any] = data.get("cloud_metadata") or {}
     devices = coordinator.data or []
 
     inverted_uids = set(
         (config_entry.options or {}).get("inverted_cover_uids") or []
     )
     covers = []
+    seen_uids: set[str] = set()
     for device in devices:
         model = device.get("model", "")
         device_uid = device.get("deviceUid", "")
-        online = device.get("online", False)
+        if not device_uid or device_uid in seen_uids:
+            continue
+        seen_uids.add(device_uid)
 
         if model in COVER_MODELS:
             dev_attrs = device.get("dev_attrs", [])
-            name = device_uid
+            gw_name = device_uid
             for attr in dev_attrs:
                 if attr.get("name") == "devName":
-                    name = attr.get("value", device_uid)
+                    gw_name = str(attr.get("value", device_uid))
                     break
+            name = resolve_device_name(metadata, device_uid, gw_name)
+            suggested_area = resolve_device_area(metadata, device_uid)
             inverted = device_uid in inverted_uids
-            covers.append(HabitatCover(apis_by_uid, primary_uid, default_api, coordinator, gateway_device_id, device_uid, name, device, inverted))
+            covers.append(
+                HabitatCover(
+                    apis_by_uid,
+                    primary_uid,
+                    default_api,
+                    coordinator,
+                    gateway_device_id,
+                    device_uid,
+                    name,
+                    device,
+                    inverted,
+                    suggested_area=suggested_area,
+                    control_router=control_router,
+                )
+            )
     async_add_entities(covers)
 
 
@@ -73,8 +96,10 @@ class HabitatCover(HabitatAvailabilityMixin, CoverEntity):
         name: str,
         device_data: dict,
         inverted: bool = False,
+        suggested_area: str | None = None,
+        control_router: HabitatControlRouter | None = None,
     ):
-        """Initialize the cover. 控制时按设备当前所属网关(childGatewayId)选 API，设备迁移后无需重载。inverted=True 时 HA 开=物理关、HA 关=物理开。"""
+        """Initialize the cover. 控制时按设备当前所属网关(childGatewayId)选 API，支持双链路云端回退。inverted=True 时 HA 开=物理关、HA 关=物理开。"""
         self._apis_by_uid = apis_by_uid or {}
         self._primary_uid = primary_uid
         self._default_api = default_api
@@ -84,6 +109,8 @@ class HabitatCover(HabitatAvailabilityMixin, CoverEntity):
         self._name = name
         self._device_data = device_data
         self._inverted = inverted
+        self._suggested_area = suggested_area
+        self._control_router = control_router
         self._level = 0  # 显示用 0-255：0=关 255=开（与 HA 一致，反向时内部已换算）
         self._attr_device_class = CoverDeviceClass.CURTAIN  # 平开帘
         self._polling_task: asyncio.Task | None = None  # 控制后的短期轮询任务
@@ -175,8 +202,16 @@ class HabitatCover(HabitatAvailabilityMixin, CoverEntity):
             name=self._name,
             manufacturer="栖息地",
             model="电动窗帘",
+            suggested_area=self._suggested_area,
             via_device_id=self._gateway_device_id,
         )
+
+    async def _send_cover(self, *, state: int | None = None, level: int | None = None) -> bool:
+        if self._control_router is not None:
+            return await self._control_router.async_set_cover(
+                self._device_uid, state=state, level=level
+            )
+        return await self._get_api().set_cover(self._device_uid, state=state, level=level)
 
     async def _refresh_from_gateway(self) -> None:
         """从网关拉取最新设备数据并更新本实体的 level（控制后 10s 内 _update_state 不覆盖）。"""
@@ -190,7 +225,7 @@ class HabitatCover(HabitatAvailabilityMixin, CoverEntity):
     async def _send_open_and_poll(self) -> None:
         """后台：发开帘指令，成功则启动轮询；失败则拉网关回滚界面。"""
         gw = self._display_to_gateway_level(255)
-        success = await self._get_api().set_cover(self._device_uid, level=gw)
+        success = await self._send_cover(level=gw)
         if not success:
             self._last_control_time = 0.0
             await self._refresh_from_gateway()
@@ -201,7 +236,7 @@ class HabitatCover(HabitatAvailabilityMixin, CoverEntity):
     async def _send_close_and_poll(self) -> None:
         """后台：发关帘指令，成功则启动轮询；失败则拉网关回滚界面。"""
         gw = self._display_to_gateway_level(0)
-        success = await self._get_api().set_cover(self._device_uid, level=gw)
+        success = await self._send_cover(level=gw)
         if not success:
             self._last_control_time = 0.0
             await self._refresh_from_gateway()
@@ -211,7 +246,7 @@ class HabitatCover(HabitatAvailabilityMixin, CoverEntity):
 
     async def _send_position_and_poll(self, display_level: int, gw: int) -> None:
         """后台：发设位指令，成功则启动轮询；失败则拉网关回滚界面。"""
-        success = await self._get_api().set_cover(self._device_uid, level=gw)
+        success = await self._send_cover(level=gw)
         if not success:
             self._last_control_time = 0.0
             await self._refresh_from_gateway()
@@ -257,7 +292,7 @@ class HabitatCover(HabitatAvailabilityMixin, CoverEntity):
 
     async def _send_stop_and_sync(self) -> None:
         """后台：发停止指令，约 4 秒后拉网关同步位置。"""
-        success = await self._get_api().set_cover(self._device_uid, state=2)
+        success = await self._send_cover(state=2)
         if not success:
             return
         await asyncio.sleep(4.0)
