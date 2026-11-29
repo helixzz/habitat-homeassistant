@@ -14,7 +14,9 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .api import HabitatAPI
 from .const import DOMAIN, LIGHT_MODELS
+from .control import HabitatControlRouter
 from .helpers import HabitatAvailabilityMixin
+from .metadata import resolve_device_area, resolve_device_name
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -31,22 +33,42 @@ async def async_setup_entry(
     default_api: HabitatAPI = data["api"]
     coordinator: DataUpdateCoordinator = data["coordinator"]
     gateway_device_id: str = data["gateway_device_id"]
+    control_router: HabitatControlRouter | None = data.get("control_router")
+    metadata: dict[str, Any] = data.get("cloud_metadata") or {}
     devices = coordinator.data or []
 
     lights = []
+    seen_uids: set[str] = set()
     for device in devices:
         model = device.get("model", "")
         device_uid = device.get("deviceUid", "")
-        online = device.get("online", False)
+        if not device_uid or device_uid in seen_uids:
+            continue
+        seen_uids.add(device_uid)
 
         if model in LIGHT_MODELS:
             dev_attrs = device.get("dev_attrs", [])
-            name = device_uid
+            gw_name = device_uid
             for attr in dev_attrs:
                 if attr.get("name") == "devName":
-                    name = attr.get("value", device_uid)
+                    gw_name = str(attr.get("value", device_uid))
                     break
-            lights.append(HabitatLight(apis_by_uid, primary_uid, default_api, coordinator, gateway_device_id, device_uid, name, device))
+            name = resolve_device_name(metadata, device_uid, gw_name)
+            suggested_area = resolve_device_area(metadata, device_uid)
+            lights.append(
+                HabitatLight(
+                    apis_by_uid,
+                    primary_uid,
+                    default_api,
+                    coordinator,
+                    gateway_device_id,
+                    device_uid,
+                    name,
+                    device,
+                    suggested_area=suggested_area,
+                    control_router=control_router,
+                )
+            )
     async_add_entities(lights)
 
 
@@ -63,8 +85,10 @@ class HabitatLight(HabitatAvailabilityMixin, LightEntity):
         device_uid: str,
         name: str,
         device_data: dict,
+        suggested_area: str | None = None,
+        control_router: HabitatControlRouter | None = None,
     ):
-        """Initialize the light. 控制时按设备当前所属网关(childGatewayId)选 API。"""
+        """Initialize the light. 控制时按设备当前所属网关(childGatewayId)选 API；支持双链路云端回退。"""
         self._apis_by_uid = apis_by_uid or {}
         self._primary_uid = primary_uid
         self._default_api = default_api
@@ -73,6 +97,8 @@ class HabitatLight(HabitatAvailabilityMixin, LightEntity):
         self._device_uid = device_uid
         self._name = name
         self._device_data = device_data
+        self._suggested_area = suggested_area
+        self._control_router = control_router
         self._state = False
         self._brightness = 0
         # 控制后一段时间内不允许多源用网关数据覆盖开关/亮度，避免界面被滞后数据改回
@@ -146,6 +172,7 @@ class HabitatLight(HabitatAvailabilityMixin, LightEntity):
             name=self._name,
             manufacturer="栖息地",
             model="色温灯",
+            suggested_area=self._suggested_area,
             via_device_id=self._gateway_device_id,
         )
 
@@ -169,13 +196,20 @@ class HabitatLight(HabitatAvailabilityMixin, LightEntity):
     async def _send_turn_on_and_sync(
         self, level_ha: int | None, old_state: bool, old_brightness: int
     ) -> None:
-        """后台：发开灯指令，失败回滚，成功则拉取网关状态同步。"""
-        success = await self._get_api().set_light(
-            self._device_uid,
-            state=1,
-            level=level_ha,
-            color_temp=None,
-        )
+        """后台：发开灯指令（本地优先 + 云端快速回退），失败回滚，成功则拉取网关状态同步。"""
+        if self._control_router is not None:
+            success = await self._control_router.async_set_light(
+                self._device_uid,
+                state=1,
+                level=level_ha,
+            )
+        else:
+            success = await self._get_api().set_light(
+                self._device_uid,
+                state=1,
+                level=level_ha,
+                color_temp=None,
+            )
         if not success:
             self._state = old_state
             self._brightness = old_brightness
@@ -209,8 +243,13 @@ class HabitatLight(HabitatAvailabilityMixin, LightEntity):
         self.hass.async_create_task(self._send_turn_off_and_sync(old_state))
 
     async def _send_turn_off_and_sync(self, old_state: bool) -> None:
-        """后台：发关灯指令，失败回滚，成功则拉取网关状态同步。"""
-        success = await self._get_api().set_light(self._device_uid, state=0)
+        """后台：发关灯指令（本地优先 + 云端快速回退），失败回滚，成功则拉取网关状态同步。"""
+        if self._control_router is not None:
+            success = await self._control_router.async_set_light(
+                self._device_uid, state=0
+            )
+        else:
+            success = await self._get_api().set_light(self._device_uid, state=0)
         if not success:
             self._state = old_state
             self.async_write_ha_state()

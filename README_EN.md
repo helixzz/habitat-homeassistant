@@ -324,6 +324,24 @@ Add new model mappings in `const.py` in `MODEL_PLATFORMS` and the relevant `*_MO
 
 ## Changelog
 
+### v0.5.0 (2026-11-29)
+
+**Switch & panel entity cleanup + automatic cloud room/name/label sync + dual control path (local primary, fast cloud fallback)**
+
+1. **Fix switch/panel entity bloat (Phase 1)**
+   - Fixed the inverted boolean bug in `switch.py` where `hidden_by_default` was passed as `entity_registry_visible_default`, and added `ZWN04GJ` (gateway model for 4+1 panels) to the hidden-by-default set.
+   - Eliminated phantom channels (`state2/3/4` on 2-gang `ZSW5GGJ` switches, bogus `state0` on stateless `CUN01GJ` scene switches) by only creating entities for `state<N>` attributes that actually exist.
+   - Smart default enablement: only enable real relay channels driving ordinary lights (via cloud `LI02` or local group membership); disable scene/5-in-1 switch channels, auxiliary channels, smart-light relays, duplicate `number` entities, and non-main-panel `humidifier` entities by default (`entity_registry_enabled_default=False`) for newly registered entities while leaving existing users' entities untouched.
+2. **Automatic cloud metadata sync with strict non-overwrite protection (Phase 2)**
+   - Pulls all home devices in one cloud call to auto-assign HA Areas (`room_name`), real device names, ordinary-light channel names (`LI02`), and additive product-type labels.
+   - Never overwrites user-assigned `area_id`, `name_by_user`, or devices with manually renamed entities; never modifies `unique_id` or `entity_id`.
+   - Persists metadata cache in config entry options so users can run a one-time import and then disable cloud login (avoiding single-session kicks with the mobile app).
+   - Added `habitat.sync_cloud_metadata` service with `dry_run` preview support, plus read-only `anti_freeze_state` sensor for cloud floor heating (`UH01`).
+3. **Dual control path: local first with fast automatic cloud fallback (Phase 3)**
+   - Added `HabitatControlRouter` covering lights, `LI02` switches, covers, AC, and fresh air/humidity.
+   - Uses fast local timeouts (1.5s connect / 3.5s total) when fallback is enabled plus a per-gateway circuit breaker (2 failures -> 45s open, zero-delay cloud routing during cooldown, automatic local recovery).
+   - Cloud availability fallback keeps entities controllable when local gateway HTTP is temporarily unreachable but cloud reports online.
+
 ### v0.4.0 (2026-11-26)
 
 **Cloud device support: the 4-in-1 water processor**

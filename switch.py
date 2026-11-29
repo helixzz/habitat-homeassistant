@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 import time
 from typing import Any
 
@@ -10,25 +11,54 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .api import HabitatAPI
 from .const import (
     DOMAIN,
-    SWITCH_MODELS,
+    SWITCH_CHANNEL_FALLBACK,
     SWITCH_CHANNEL_NAME_ATTR_PATTERNS,
     SWITCH_MODEL_CHANNEL_LABELS,
-    SWITCH_CHANNEL_FALLBACK,
+    SWITCH_MODEL_STATE_LABELS,
+    SWITCH_MODELS,
     SWITCH_MODELS_HIDDEN_BY_DEFAULT,
+    SWITCH_REAL_RELAY_INDICES,
 )
+from .control import HabitatControlRouter
 from .helpers import HabitatAvailabilityMixin
+from .metadata import (
+    has_cloud_metadata_for_device,
+    resolve_channel_name,
+    resolve_device_area,
+    resolve_device_name,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
+_STATE_INDEX_RE = re.compile(r"^state(\d+)$")
 
-def _channel_label_for_switch(dev_attrs: list, model: str, channel_index: int) -> str:
-    """从 dev_attrs 或模型默认值解析该通道的显示名称（如 按键1、情景、左键）。"""
+
+def _extract_state_indices(dev_attrs: list) -> list[int]:
+    """只提取网关 dev_attrs 里实际存在的 state<N> 编号，杜绝幽灵通道（如双键开关的 state2/3/4）。"""
+    indices: set[int] = set()
+    for attr in dev_attrs or []:
+        name = str(attr.get("name") or "")
+        m = _STATE_INDEX_RE.match(name)
+        if m:
+            indices.add(int(m.group(1)))
+    return sorted(indices)
+
+
+def _channel_label_for_switch(
+    dev_attrs: list,
+    model: str,
+    channel_index: int,
+    *,
+    cloud_channel_name: str | None = None,
+) -> str:
+    """解析通道显示名称：云端普通灯名 > 网关属性 > 按 state 编号的型号映射 > 旧版索引映射 > 通用兜底。"""
+    if cloud_channel_name:
+        return cloud_channel_name
     for pattern in SWITCH_CHANNEL_NAME_ATTR_PATTERNS:
         attr_name = pattern.format(i=channel_index)
         for attr in dev_attrs:
@@ -39,10 +69,43 @@ def _channel_label_for_switch(dev_attrs: list, model: str, channel_index: int) -
                 if val is not None and str(val).strip():
                     return str(val).strip()
                 break
+    state_map = SWITCH_MODEL_STATE_LABELS.get(model)
+    if state_map and channel_index in state_map:
+        return state_map[channel_index]
     defaults = SWITCH_MODEL_CHANNEL_LABELS.get(model)
     if defaults and 0 <= channel_index < len(defaults):
         return defaults[channel_index]
     return SWITCH_CHANNEL_FALLBACK.format(i=channel_index + 1)
+
+
+def _should_enable_switch_channel(
+    model: str,
+    device_uid: str,
+    state_index: int,
+    metadata: dict[str, Any] | None,
+    panels_smart_only: set[str],
+) -> bool:
+    """判断某个开关通道是否应该默认启用（仅影响新注册实体，绝不动老用户已调整过的实体）。
+
+    判定逻辑：
+    1. 云端明确标记该通道接了普通灯（LI02）→ 启用。
+    2. 情景/五合一/1+4 等多功能面板 → 默认禁用（无本地灯具继电器）。
+    3. 已知单/双键开关的非继电器辅助通道（如 ZSW5GGJ 的 state0/5、ZSW5BGJ 的 state0/2/3/4）→ 默认禁用。
+    4. 有云端元数据但该通道没有 LI02 记录（说明接的是常火智能灯控器）→ 默认禁用，防误关断电。
+    5. 纯本地模式：若网关分组显示该面板只控智能灯（组成员不含自己）→ 默认禁用；否则启用。
+    """
+    if resolve_channel_name(metadata, device_uid, state_index) is not None:
+        return True
+    if model in SWITCH_MODELS_HIDDEN_BY_DEFAULT:
+        return False
+    real_relays = SWITCH_REAL_RELAY_INDICES.get(model)
+    if real_relays is not None and state_index not in real_relays:
+        return False
+    if has_cloud_metadata_for_device(metadata, device_uid):
+        return False
+    if device_uid in panels_smart_only:
+        return False
+    return True
 
 
 async def async_setup_entry(
@@ -57,44 +120,66 @@ async def async_setup_entry(
     default_api: HabitatAPI = data["api"]
     coordinator: DataUpdateCoordinator = data["coordinator"]
     gateway_device_id: str = data["gateway_device_id"]
+    control_router: HabitatControlRouter | None = data.get("control_router")
+    metadata: dict[str, Any] = data.get("cloud_metadata") or {}
+    panels_smart_only: set[str] = data.get("panels_smart_only") or set()
     devices = coordinator.data or []
 
     switches = []
+    seen_uids: set[str] = set()
     for device in devices:
         model = device.get("model", "")
         device_uid = device.get("deviceUid", "")
-        online = device.get("online", False)
-        
-        if model in SWITCH_MODELS:
-            dev_attrs = device.get("dev_attrs", [])
-            name = device_uid
-            for attr in dev_attrs:
-                if attr.get("name") == "devName":
-                    name = attr.get("value", device_uid)
-                    break
-            
-            # Check if it's a multi-button switch (like 4+1 panel)
-            switch_count = 0
-            for attr in dev_attrs:
-                if attr.get("name", "").startswith("state") and not attr.get("name", "").startswith("stateOffset"):
-                    try:
-                        idx = int(attr.get("name", "").replace("state", ""))
-                        if idx >= switch_count:
-                            switch_count = idx + 1
-                    except:
-                        pass
-            
-            hidden_by_default = model in SWITCH_MODELS_HIDDEN_BY_DEFAULT
-            if switch_count > 1:
-                for i in range(switch_count):
-                    channel_label = _channel_label_for_switch(dev_attrs, model, i)
-                    switch_name = f"{name} {channel_label}"
-                    switches.append(
-                        HabitatSwitch(apis_by_uid, primary_uid, default_api, coordinator, gateway_device_id, device_uid, switch_name, device, i, hidden_by_default)
-                    )
-            else:
-                switches.append(HabitatSwitch(apis_by_uid, primary_uid, default_api, coordinator, gateway_device_id, device_uid, name, device, 0, hidden_by_default))
-    
+        if not device_uid or device_uid in seen_uids:
+            continue
+        seen_uids.add(device_uid)
+
+        if model not in SWITCH_MODELS:
+            continue
+
+        dev_attrs = device.get("dev_attrs", [])
+        gw_name = device_uid
+        for attr in dev_attrs:
+            if attr.get("name") == "devName":
+                gw_name = str(attr.get("value", device_uid))
+                break
+
+        device_name = resolve_device_name(metadata, device_uid, gw_name)
+        suggested_area = resolve_device_area(metadata, device_uid)
+        indices = _extract_state_indices(dev_attrs)
+        if not indices:
+            # 纯情景开关（如 CUN01GJ）网关根本没有 state* 属性，不再硬建无效的 state0 开关
+            _LOGGER.debug("开关 %s (%s) 没有 state* 通道，跳过创建 switch 实体", device_uid, model)
+            continue
+
+        for idx in indices:
+            cloud_ch_name = resolve_channel_name(metadata, device_uid, idx)
+            channel_label = _channel_label_for_switch(
+                dev_attrs, model, idx, cloud_channel_name=cloud_ch_name
+            )
+            # 云端已给出明确灯名（如「台盆镜柜灯带」）时直接用作实体名；否则「设备名 通道名」
+            entity_name = cloud_ch_name if cloud_ch_name else f"{device_name} {channel_label}"
+            enabled_default = _should_enable_switch_channel(
+                model, device_uid, idx, metadata, panels_smart_only
+            )
+            switches.append(
+                HabitatSwitch(
+                    apis_by_uid,
+                    primary_uid,
+                    default_api,
+                    coordinator,
+                    gateway_device_id,
+                    device_uid,
+                    device_name,
+                    entity_name,
+                    device,
+                    idx,
+                    enabled_default=enabled_default,
+                    suggested_area=suggested_area,
+                    control_router=control_router,
+                )
+            )
+
     async_add_entities(switches)
 
 
@@ -109,24 +194,32 @@ class HabitatSwitch(HabitatAvailabilityMixin, SwitchEntity):
         coordinator: DataUpdateCoordinator,
         gateway_device_id: str,
         device_uid: str,
-        name: str,
+        device_name: str,
+        entity_name: str,
         device_data: dict,
         switch_index: int,
-        entity_registry_visible_default: bool = True,
+        enabled_default: bool = True,
+        suggested_area: str | None = None,
+        control_router: HabitatControlRouter | None = None,
     ):
-        """Initialize the switch. 情景/五合一/多合一面板可传 entity_registry_visible_default=False 默认隐藏。"""
+        """Initialize the switch. enabled_default=False 仅影响新注册实体，不影响老用户已有实体。"""
         self._apis_by_uid = apis_by_uid or {}
         self._primary_uid = primary_uid
         self._default_api = default_api
         self._coordinator = coordinator
         self._gateway_device_id = gateway_device_id
         self._device_uid = device_uid
-        self._name = name
+        self._device_name = device_name
+        self._name = entity_name
         self._device_data = device_data
         self._switch_index = switch_index
+        self._suggested_area = suggested_area
+        self._control_router = control_router
         self._state = False
         self._last_control_time: float = 0.0
-        self._attr_entity_registry_visible_default = entity_registry_visible_default
+        # 修复历史反转 Bug：同时设置 enabled_default 与 visible_default
+        self._attr_entity_registry_enabled_default = enabled_default
+        self._attr_entity_registry_visible_default = enabled_default
 
         self._update_state()
 
@@ -146,7 +239,11 @@ class HabitatSwitch(HabitatAvailabilityMixin, SwitchEntity):
         for device in self._coordinator.data or []:
             if device.get("deviceUid") == self._device_uid:
                 child_uid = device.get("childGatewayId") or self._primary_uid
-                return self._apis_by_uid.get(child_uid) or self._apis_by_uid.get(self._primary_uid) or self._default_api
+                return (
+                    self._apis_by_uid.get(child_uid)
+                    or self._apis_by_uid.get(self._primary_uid)
+                    or self._default_api
+                )
         return self._apis_by_uid.get(self._primary_uid) or self._default_api
 
     @property
@@ -169,9 +266,10 @@ class HabitatSwitch(HabitatAvailabilityMixin, SwitchEntity):
         """Return device info. All channels share same physical device."""
         return DeviceInfo(
             identifiers={(DOMAIN, self._device_uid)},
-            name=self._name.rsplit(" ", 1)[0] if " " in self._name else self._name,
+            name=self._device_name,
             manufacturer="栖息地",
             model="智能开关",
+            suggested_area=self._suggested_area,
             via_device_id=self._gateway_device_id,
         )
 
@@ -190,8 +288,15 @@ class HabitatSwitch(HabitatAvailabilityMixin, SwitchEntity):
         self.hass.async_create_task(self._send_switch_and_sync(0))
 
     async def _send_switch_and_sync(self, state: int) -> None:
-        """后台：发开关指令，失败则拉网关回滚界面。"""
-        success = await self._get_api().set_switch(self._device_uid, state, self._switch_index)
+        """后台：发开关指令（支持本地优先 + 云端快速回退），失败则拉网关回滚界面。"""
+        if self._control_router is not None:
+            success = await self._control_router.async_set_switch(
+                self._device_uid, state, self._switch_index
+            )
+        else:
+            success = await self._get_api().set_switch(
+                self._device_uid, state, self._switch_index
+            )
         if not success:
             self._last_control_time = 0.0
             await self._coordinator.async_request_refresh()

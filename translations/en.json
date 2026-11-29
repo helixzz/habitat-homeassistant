@@ -39,15 +39,21 @@
     "step": {
       "init": {
         "data": {
-          "cloud_enabled": "Enable cloud account (for devices the gateway cannot see, e.g. the 4-in-1 water processor)",
+          "curtain_dir_watchdog": "Curtain direction watchdog (reapply saved curtain direction after gateway reconnect)",
+          "decouple_panel_buttons": "Decouple panel buttons (multicast to smart lights instead of switching local relay; requires button groups on the panel's own gateway)",
+          "poll_interval": "Local gateway polling interval (seconds)",
+          "cloud_enabled": "Enable cloud account (water processor, automatic room/name sync, and cloud fallback control)",
           "cloud_mobile": "Cloud account phone number",
           "cloud_login": "Log in / re-login to the cloud now (SMS code required)",
+          "cloud_sync_metadata": "Auto-sync rooms and device names from cloud (fills blanks only; never overwrites manual edits)",
+          "cloud_sync_labels": "Auto-add HA device labels by product type (additive only; preserves custom labels)",
+          "cloud_fallback": "Enable dual control path (local first, fast automatic fallback to cloud on failure)",
           "cloud_poll_interval": "Cloud polling interval (seconds)"
         }
       },
       "cloud_code": {
         "title": "Cloud login",
-        "description": "A code was sent to {mobile}. After logging in, devices the gateway cannot see (such as the 4-in-1 water processor) become available.",
+        "description": "A code was sent to {mobile}. Once logged in, rooms, device names, cloud-only devices, and cloud fallback become available.",
         "data": {
           "cloud_code": "SMS code"
         }

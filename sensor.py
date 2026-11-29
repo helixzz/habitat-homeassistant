@@ -26,13 +26,16 @@ from homeassistant.helpers.update_coordinator import (
 from .api import HabitatAPI
 from .const import (
     AC_MODELS,
+    CLOUD_FLOORHEAT_TYPE,
     CLOUD_WATER_TYPE,
     DOMAIN,
     FA_MODEL,
     GA_MODEL,
     SENSOR_MODELS,
 )
+from .control import HabitatControlRouter
 from .helpers import HabitatAvailabilityMixin, is_main_panel
+from .metadata import resolve_device_area, resolve_device_name
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -71,49 +74,60 @@ async def async_setup_entry(
     default_api: HabitatAPI = data["api"]
     coordinator: DataUpdateCoordinator = data["coordinator"]
     gateway_device_id: str = data["gateway_device_id"]
+    control_router: HabitatControlRouter | None = data.get("control_router")
+    metadata = data.get("cloud_metadata") or {}
     devices = coordinator.data or []
 
     sensors = []
+    seen_uids: set[str] = set()
     for device in devices:
         model = device.get("model", "")
         device_uid = device.get("deviceUid", "")
-        online = device.get("online", False)
+        if not device_uid or device_uid in seen_uids:
+            continue
+        seen_uids.add(device_uid)
         child_uid = device.get("childGatewayId") or primary_uid
         api = apis_by_uid.get(child_uid) if apis_by_uid else default_api
         api = api or apis_by_uid.get(primary_uid) or default_api
         dev_attrs = device.get("dev_attrs", [])
-        
-        # Get device name
-        name = device_uid
+
+        gw_name = device_uid
         for attr in dev_attrs:
             if attr.get("name") == "devName":
-                name = attr.get("value", device_uid)
+                gw_name = str(attr.get("value", device_uid))
                 break
-        
+
+        name = resolve_device_name(metadata, device_uid, gw_name)
+        suggested_area = resolve_device_area(metadata, device_uid)
+        common_kw = {
+            "suggested_area": suggested_area,
+            "control_router": control_router,
+        }
+
         # 五合一传感器：实体名仅保留类型（温度、湿度等），设备名单独传入 device_info
         if model in SENSOR_MODELS:
             sensors.append(
-                HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "温度", device, "temperature", SensorDeviceClass.TEMPERATURE, UnitOfTemperature.CELSIUS)
+                HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "温度", device, "temperature", SensorDeviceClass.TEMPERATURE, UnitOfTemperature.CELSIUS, **common_kw)
             )
             sensors.append(
-                HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "湿度", device, "humidity", SensorDeviceClass.HUMIDITY, PERCENTAGE)
+                HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "湿度", device, "humidity", SensorDeviceClass.HUMIDITY, PERCENTAGE, **common_kw)
             )
             sensors.append(
-                HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "PM2.5", device, "PM2_5U", SensorDeviceClass.PM25, "μg/m³")
+                HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "PM2.5", device, "PM2_5U", SensorDeviceClass.PM25, "μg/m³", **common_kw)
             )
             sensors.append(
-                HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "PM10", device, "PM10U", SensorDeviceClass.PM10, "μg/m³")
+                HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "PM10", device, "PM10U", SensorDeviceClass.PM10, "μg/m³", **common_kw)
             )
             sensors.append(
-                HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "CO2", device, "CO2M", SensorDeviceClass.CO2, "ppm")
+                HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "CO2", device, "CO2M", SensorDeviceClass.CO2, "ppm", **common_kw)
             )
             sensors.append(
-                HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "AQI", device, "homeAQI", SensorDeviceClass.AQI, None)
+                HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "AQI", device, "homeAQI", SensorDeviceClass.AQI, None, **common_kw)
             )
             # 主面板：地暖状态只读；滤芯/加湿器使用小时（若有）
             if is_main_panel(dev_attrs):
                 sensors.append(
-                    HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "地暖状态", device, "homeFloorheatState", None, None)
+                    HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "地暖状态", device, "homeFloorheatState", None, None, **common_kw)
                 )
                 for attr_name, label in (
                     ("newWindFilterelementServicehours", "滤芯使用小时"),
@@ -121,22 +135,22 @@ async def async_setup_entry(
                 ):
                     if any(a.get("name") == attr_name for a in dev_attrs):
                         sensors.append(
-                            HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, label, device, attr_name, None, "hours")
+                            HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, label, device, attr_name, None, "hours", **common_kw)
                         )
-        
+
         # 空调传感器
         elif model in AC_MODELS:
             sensors.append(
-                HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "当前温度", device, "temperature", SensorDeviceClass.TEMPERATURE, UnitOfTemperature.CELSIUS)
+                HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "当前温度", device, "temperature", SensorDeviceClass.TEMPERATURE, UnitOfTemperature.CELSIUS, **common_kw)
             )
             sensors.append(
-                HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "设定温度", device, "roomSettemp", SensorDeviceClass.TEMPERATURE, UnitOfTemperature.CELSIUS)
+                HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "设定温度", device, "roomSettemp", SensorDeviceClass.TEMPERATURE, UnitOfTemperature.CELSIUS, **common_kw)
             )
-        
+
         # 新风机
         elif model == FA_MODEL:
             sensors.append(
-                HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "湿度", device, "humidity", SensorDeviceClass.HUMIDITY, PERCENTAGE)
+                HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "湿度", device, "humidity", SensorDeviceClass.HUMIDITY, PERCENTAGE, **common_kw)
             )
             filters_hours = None
             for attr in dev_attrs:
@@ -144,30 +158,48 @@ async def async_setup_entry(
                     filters_hours = attr.get("value")
             if filters_hours is not None:
                 sensors.append(
-                    HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "滤芯使用小时", device, "newWindFilterelementServicehours", None, "hours")
+                    HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "滤芯使用小时", device, "newWindFilterelementServicehours", None, "hours", **common_kw)
                 )
-        
+
         # 燃气报警器
         elif model == GA_MODEL:
             sensors.append(
-                HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "气体状态", device, "sensor_gas_state", None, None)
+                HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "气体状态", device, "sensor_gas_state", None, None, **common_kw)
             )
             sensors.append(
-                HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "气体浓度", device, "sensor_gas_concentration", None, "ppm")
+                HabitatSensor(api, coordinator, gateway_device_id, device_uid, name, "气体浓度", device, "sensor_gas_concentration", None, "ppm", **common_kw)
             )
-    
-    # --- 云端设备（Zigbee 网关上没有的）：四合一水处理器 -------------------
+
+    # --- 云端设备：四合一水处理器 + 地暖防冻状态（网关不单独上报 anti_freeze_state）---
     cloud_coordinator = data.get("cloud_coordinator")
     if cloud_coordinator is not None:
         for cloud_device in cloud_coordinator.data or []:
-            if cloud_device.get("type_code") != CLOUD_WATER_TYPE:
-                continue
-            for spec in WATER_SENSORS:
-                sensors.append(
-                    HabitatCloudWaterSensor(
-                        cloud_coordinator, cloud_device, gateway_device_id, *spec
+            tcode = cloud_device.get("type_code")
+            if tcode == CLOUD_WATER_TYPE:
+                for spec in WATER_SENSORS:
+                    sensors.append(
+                        HabitatCloudWaterSensor(
+                            cloud_coordinator, cloud_device, gateway_device_id, *spec
+                        )
                     )
-                )
+            elif tcode == CLOUD_FLOORHEAT_TYPE:
+                attrs = cloud_device.get("attrs") or {}
+                if "anti_freeze_state" in attrs:
+                    sensors.append(
+                        HabitatCloudWaterSensor(
+                            cloud_coordinator,
+                            cloud_device,
+                            gateway_device_id,
+                            "anti_freeze_state",
+                            "地暖防冻状态",
+                            1,
+                            None,
+                            None,
+                            None,
+                            "mdi:snowflake-thermometer",
+                            attach_to_local_device=True,
+                        )
+                    )
 
     async_add_entities(sensors)
 
@@ -187,6 +219,8 @@ class HabitatSensor(HabitatAvailabilityMixin, SensorEntity):
         attr_name: str,
         device_class: str,
         unit: str,
+        suggested_area: str | None = None,
+        control_router: HabitatControlRouter | None = None,
     ):
         """Initialize the sensor. device_name 为设备显示名（如 书房面板），name 为实体名（如 温度、湿度）。"""
         self._api = api
@@ -199,8 +233,10 @@ class HabitatSensor(HabitatAvailabilityMixin, SensorEntity):
         self._attr_name = attr_name
         self._device_class = device_class
         self._unit = unit
+        self._suggested_area = suggested_area
+        self._control_router = control_router
         self._state = None
-        
+
         self._update_state()
 
     def _update_state(self):
@@ -255,6 +291,7 @@ class HabitatSensor(HabitatAvailabilityMixin, SensorEntity):
             name=self._device_name,
             manufacturer="栖息地",
             model="传感器",
+            suggested_area=self._suggested_area,
             via_device_id=self._gateway_device_id,
         )
 
@@ -268,7 +305,7 @@ class HabitatSensor(HabitatAvailabilityMixin, SensorEntity):
 
 
 class HabitatCloudWaterSensor(CoordinatorEntity, SensorEntity):
-    """云端设备（四合一水处理器）的传感器。
+    """云端设备（四合一水处理器 / 地暖防冻状态）的传感器。
 
     数据来自 HabitatCloudCoordinator（厂商云端 API），不是本地网关。
     """
@@ -285,6 +322,8 @@ class HabitatCloudWaterSensor(CoordinatorEntity, SensorEntity):
         device_class,
         state_class,
         icon: str,
+        *,
+        attach_to_local_device: bool = False,
     ) -> None:
         super().__init__(coordinator)
         self._gateway_device_id = gateway_device_id
@@ -293,6 +332,7 @@ class HabitatCloudWaterSensor(CoordinatorEntity, SensorEntity):
         self._device_name = device.get("name", "水处理")
         self._model_name = device.get("model_name") or device.get("model") or "水处理"
         self._room = device.get("room") or None
+        self._attach_to_local_device = attach_to_local_device
         self._key = key
         self._scale = scale
         self._device_class = device_class
@@ -339,8 +379,13 @@ class HabitatCloudWaterSensor(CoordinatorEntity, SensorEntity):
 
     @property
     def device_info(self) -> DeviceInfo:
+        identifier = (
+            (DOMAIN, self._device_number)
+            if self._attach_to_local_device
+            else (DOMAIN, f"cloud_{self._device_number}")
+        )
         return DeviceInfo(
-            identifiers={(DOMAIN, f"cloud_{self._device_number}")},
+            identifiers={identifier},
             name=self._device_name,
             manufacturer="栖息地",
             model=self._model_name,

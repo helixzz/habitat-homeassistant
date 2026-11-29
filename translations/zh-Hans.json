@@ -32,15 +32,21 @@
     "step": {
       "init": {
         "data": {
-          "cloud_enabled": "启用云端账号（用于网关看不到的设备，如四合一水处理器）",
+          "curtain_dir_watchdog": "窗帘方向看护（网关重启或重连后自动补发已保存的窗帘方向）",
+          "decouple_panel_buttons": "面板按键解绑（按键改发 Zigbee 组播控灯，不再切断灯控器供电；需所属网关已有按键分组）",
+          "poll_interval": "本地网关状态轮询间隔（秒）",
+          "cloud_enabled": "启用云端账号（用于水处理器、自动同步房间/名称，以及云端回退控制）",
           "cloud_mobile": "云端账号手机号",
           "cloud_login": "立即登录/重新登录云端（需要短信验证码）",
+          "cloud_sync_metadata": "自动用云端同步房间与设备名称（仅补空白，绝不覆盖手动设置）",
+          "cloud_sync_labels": "自动按设备品类追加 HA 标签（仅追加，不删除自定义标签）",
+          "cloud_fallback": "启用双控制链路（本地优先，网关不可达/失败时自动快速回退云端）",
           "cloud_poll_interval": "云端轮询间隔（秒）"
         }
       },
       "cloud_code": {
         "title": "登录云端账号",
-        "description": "已向 {mobile} 发送验证码（iOS 会在输入框上方自动提示）。输入后可获取网关看不到的设备，例如四合一水处理器。",
+        "description": "已向 {mobile} 发送验证码（iOS 会在输入框上方自动提示）。登录成功后将自动导入房间、设备名，并启用云端设备与双链路回退。",
         "data": {
           "cloud_code": "短信验证码"
         }
