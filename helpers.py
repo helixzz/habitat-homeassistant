@@ -37,6 +37,10 @@ class HabitatAvailabilityMixin:
 
     @property
     def available(self) -> bool:
-        """网关上报 online=false 时不可用；实体本身始终存在。"""
+        """网关上报 online=false 时不可用；若启用双链路且云端在线，则由云端兜底保持可用。"""
         data = getattr(self, "_device_data", None) or {}
+        router = getattr(self, "_control_router", None)
+        uid = getattr(self, "_device_uid", "")
+        if router is not None and uid:
+            return router.is_device_available(uid, data)
         return bool(data.get("online", True))

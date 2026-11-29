@@ -87,6 +87,9 @@ SERVICE_REAPPLY_CURTAIN_DIR = "reapply_curtain_direction"
 # --- 云端（App）账号 -------------------------------------------------------------
 # 有些设备**不在 Zigbee 网关上**，只存在于厂商云端（实测：四合一水处理器
 # SHX-ECL1-V1，设备号以 YD 开头）。这类设备只能通过云端 API 读取。
+# 同时，云端还保存着每个设备的真实房间名（room_name）、设备名（device_name）、
+# 开关哪一路接了普通灯（LI02），以及各品类的云端控制目标（device_id/room_id），
+# 可用于：① 自动分房/命名/打标（不覆盖用户手动设置）；② 本地控制失败时快速回退云端。
 # 云端登录只有短信验证码一种方式，且**没有 token 刷新接口** —— 过期后必须重新
 # 走一次短信登录（集成会触发 HA 的「重新认证」流程）。
 CONF_CLOUD_ENABLED = "cloud_enabled"
@@ -94,15 +97,43 @@ CONF_CLOUD_MOBILE = "cloud_mobile"
 CONF_CLOUD_TOKEN = "cloud_token"
 CONF_CLOUD_HOME_ID = "cloud_home_id"
 CONF_CLOUD_POLL_INTERVAL = "cloud_poll_interval"
+# 自动用云端同步房间、名称与标签（严格不覆盖用户手动修改过的配置）
+CONF_CLOUD_SYNC_METADATA = "cloud_sync_metadata"
+CONF_CLOUD_SYNC_LABELS = "cloud_sync_labels"
+# 持久化的云端元数据缓存：即使退出云端登录（避免和手机 App 抢单会话），
+# 已导入的房间、名称和普通灯通道映射也继续保留。
+CONF_CLOUD_METADATA = "cloud_metadata"
+# 双控制链路：本地网关优先，失败时自动快速回退云端指令
+CONF_CLOUD_FALLBACK = "cloud_fallback"
+# 手动触发云端元数据同步的服务（支持 dry_run 预览、默认只补空白不覆盖）
+SERVICE_SYNC_CLOUD_METADATA = "sync_cloud_metadata"
 # 云端前面有 WAF：请求必须伪装成 App 的 User-Agent，否则验证码根本不会发出
 CLOUD_AUTH_HOST = "habitat-app-cloud.nanshe-tech.com"
 CLOUD_APP_USER_AGENT = "qi xi de/2.7.1 (iPhone; iOS 26.5.1; Scale/3.00)"
 # 云端设备变化很慢（TDS、滤芯寿命），没必要频繁轮询
 DEFAULT_CLOUD_POLL_INTERVAL = 60
 CLOUD_POLL_INTERVAL_CHOICES = [30, 60, 120, 300]
-# 目前只接「水处理」：其余云端设备（空调/新风/地暖/传感器）都是五合一面板的
-# 虚拟子设备，网关侧已经能拿到，走云端反而会重复。
+# 云端设备类型代码
 CLOUD_WATER_TYPE = "WT"
+CLOUD_FLOORHEAT_TYPE = "UH"
+# 本地控制快速失败与熔断参数（仅在启用云端回退时缩短控制超时）
+LOCAL_CONTROL_CONNECT_TIMEOUT = 1.5
+LOCAL_CONTROL_TOTAL_TIMEOUT = 3.5
+CIRCUIT_FAILURE_THRESHOLD = 2
+CIRCUIT_OPEN_SECONDS = 45.0
+# 网关/云端出厂默认名（这些名字在各房间大量重复，需要拼上房间名区分，也用于判定是否「未手动命名」）
+GENERIC_FACTORY_NAMES = frozenset({
+    "CCT Lights",
+    "智能窗帘电机",
+    "窗帘电机",
+    "五合一面板",
+    "单键智能开关",
+    "双键智能开关",
+    "4键情景开关",
+    "1+4面板",
+    "传感器",
+    "可燃气体传感器",
+})
 
 # --- 面板「按键直控继电器」解绑 -------------------------------------------------
 # 面板固件里有两套彼此独立的绑定：
@@ -162,11 +193,37 @@ PANEL_5IN1_MODELS = frozenset({"ZSW5HGJ", "SHC-4J01-SW"})
 PANEL_5IN1_MAIN_ATTRS = ("newWindFilterelementServicehours", "newWindHumidifierServicehours")
 FAN_LEVEL_AUTO = 7  # 空调/新风风速 0=关 1-6=档位 7=自动
 
-# 情景/五合一/多合一面板：其上“开关”实体默认在实体注册表中隐藏，用户可在 设置→实体 中取消隐藏
+# 按模型和实际网关 state 编号映射通道名（实测：ZSW5GGJ 的 S1=state1、S2=state6，
+# ZSW5BGJ 的 S1=state1，并非从 state0 连续编号）
+SWITCH_MODEL_STATE_LABELS: dict[str, dict[int, str]] = {
+    "ZSW5GGJ": {1: "S1", 6: "S2", 0: "通道0", 5: "通道5"},
+    "SHC-8Q03-SW": {1: "S1", 6: "S2", 0: "通道0", 5: "通道5"},
+    "ZSW5BGJ": {1: "S1", 0: "通道0", 2: "通道2", 3: "通道3", 4: "通道4"},
+    "SHC-8Q02-SW": {1: "S1", 0: "通道0", 2: "通道2", 3: "通道3", 4: "通道4"},
+    "ZWN04GJ": {1: "单键", 0: "通道0", 2: "情景2", 3: "情景3", 4: "情景4"},
+    "SHC-8Q04-SW": {1: "单键", 0: "通道0", 2: "情景2", 3: "情景3", 4: "情景4"},
+    "ZSW5HGJ": {0: "按键1", 1: "按键2", 2: "按键3", 3: "按键4", 4: "按键5"},
+    "SHC-8W01-SW": {0: "按键1", 1: "按键2", 2: "按键3", 3: "按键4", 4: "按键5"},
+}
+# 各开关型号实际对应物理负载继电器的 state 编号（与云端 LI02 普通灯属性实测对齐）。
+# 不在此集合里的 state* 通道（如双键开关的 state0/5、单键开关的 state0/2/3/4）为辅助/非继电器通道，
+# 默认禁用以避免产生一堆无用开关实体。
+SWITCH_REAL_RELAY_INDICES: dict[str, frozenset[int]] = {
+    "ZSW5BGJ": frozenset({1}),
+    "SHC-8Q02-SW": frozenset({1}),
+    "ZSW5GGJ": frozenset({1, 6}),
+    "SHC-8Q03-SW": frozenset({1, 6}),
+    "ZWN04GJ": frozenset({1}),
+    "SHC-8Q04-SW": frozenset({1}),
+}
+
+# 情景/五合一/多合一面板：其上“开关”实体默认在实体注册表中禁用（且隐藏），
+# 仅影响新注册实体，不会动老用户已手动启用/调整过的实体。
 SWITCH_MODELS_HIDDEN_BY_DEFAULT = frozenset({
     "ZSW5HGJ",      # 五合一面板 (网关型号)
     "SHC-8W01-SW",  # 五合一面板 (App 型号)
     "SHC-8W02-SW",  # 4 键情景
-    "SHC-8Q04-SW",  # 四加一面板 (单键+情景1-4)
-    "CUN01GJ",      # 情景开关
+    "ZWN04GJ",      # 四加一面板 (网关型号)
+    "SHC-8Q04-SW",  # 四加一面板 (App 型号)
+    "CUN01GJ",      # 情景开关 (网关型号)
 })

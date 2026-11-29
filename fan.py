@@ -11,8 +11,10 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .api import HabitatAPI
-from .const import DOMAIN, PANEL_5IN1_MODELS, FAN_LEVEL_AUTO
+from .const import DOMAIN, PANEL_5IN1_MODELS
+from .control import HabitatControlRouter
 from .helpers import HabitatAvailabilityMixin, get_attr_value, is_main_panel
+from .metadata import resolve_device_area, resolve_device_name
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -49,24 +51,31 @@ async def async_setup_entry(
     default_api: HabitatAPI = data["api"]
     coordinator: DataUpdateCoordinator = data["coordinator"]
     gateway_device_id: str = data["gateway_device_id"]
+    control_router: HabitatControlRouter | None = data.get("control_router")
+    metadata = data.get("cloud_metadata") or {}
     devices = coordinator.data or []
 
     entities = []
+    seen_uids: set[str] = set()
     for device in devices:
         model = device.get("model", "")
         device_uid = device.get("deviceUid", "")
-        online = device.get("online", False)
+        if not device_uid or device_uid in seen_uids:
+            continue
+        seen_uids.add(device_uid)
         dev_attrs = device.get("dev_attrs", [])
 
         if model not in PANEL_5IN1_MODELS or not is_main_panel(dev_attrs):
             continue
 
-        name = device_uid
+        gw_name = device_uid
         for attr in dev_attrs:
             if attr.get("name") == "devName":
-                name = attr.get("value", device_uid)
+                gw_name = str(attr.get("value", device_uid))
                 break
 
+        name = resolve_device_name(metadata, device_uid, gw_name)
+        suggested_area = resolve_device_area(metadata, device_uid)
         entities.append(
             HabitatFan(
                 apis_by_uid,
@@ -77,6 +86,8 @@ async def async_setup_entry(
                 device_uid,
                 name,
                 device,
+                suggested_area=suggested_area,
+                control_router=control_router,
             )
         )
 
@@ -102,6 +113,8 @@ class HabitatFan(HabitatAvailabilityMixin, FanEntity):
         device_uid: str,
         device_name: str,
         device_data: dict,
+        suggested_area: str | None = None,
+        control_router: HabitatControlRouter | None = None,
     ):
         self._apis_by_uid = apis_by_uid or {}
         self._primary_uid = primary_uid
@@ -111,6 +124,8 @@ class HabitatFan(HabitatAvailabilityMixin, FanEntity):
         self._device_uid = device_uid
         self._device_name = device_name
         self._device_data = device_data
+        self._suggested_area = suggested_area
+        self._control_router = control_router
         self._update_state()
 
     def _get_api(self) -> HabitatAPI:
@@ -163,6 +178,7 @@ class HabitatFan(HabitatAvailabilityMixin, FanEntity):
             name=self._device_name,
             manufacturer="栖息地",
             model="五合一面板",
+            suggested_area=self._suggested_area,
             via_device_id=self._gateway_device_id,
         )
 
@@ -182,10 +198,12 @@ class HabitatFan(HabitatAvailabilityMixin, FanEntity):
         await self.async_set_percentage(LEVEL_TO_PERCENT[1])
 
     async def async_turn_off(self) -> None:
-        api = self._get_api()
-        ok = await api.set_device_attribute(
-            self._device_uid, "newWind11Fanlevel", 0
-        )
+        if self._control_router is not None:
+            ok = await self._control_router.async_set_fan_speed(self._device_uid, 0)
+        else:
+            ok = await self._get_api().set_device_attribute(
+                self._device_uid, "newWind11Fanlevel", 0
+            )
         if not ok:
             await self._coordinator.async_request_refresh()
             self._refresh_device_data()
@@ -199,10 +217,12 @@ class HabitatFan(HabitatAvailabilityMixin, FanEntity):
 
     async def async_set_percentage(self, percentage: int) -> None:
         level = _level_from_percentage(percentage)
-        api = self._get_api()
-        ok = await api.set_device_attribute(
-            self._device_uid, "newWind11Fanlevel", level
-        )
+        if self._control_router is not None:
+            ok = await self._control_router.async_set_fan_speed(self._device_uid, level)
+        else:
+            ok = await self._get_api().set_device_attribute(
+                self._device_uid, "newWind11Fanlevel", level
+            )
         if not ok:
             await self._coordinator.async_request_refresh()
             self._refresh_device_data()
@@ -217,14 +237,19 @@ class HabitatFan(HabitatAvailabilityMixin, FanEntity):
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         if preset_mode != NEWWIND_PRESET_AUTO:
             return
-        api = self._get_api()
-        ok = await api.set_device_attribute(
-            self._device_uid, "newWind11Fanlevel", 0
-        )
-        if ok:
-            ok = await api.set_device_attribute(
-                self._device_uid, "newWindMode", 2
+        if self._control_router is not None:
+            ok = await self._control_router.async_set_fan_speed(
+                self._device_uid, 0, auto=True
             )
+        else:
+            api = self._get_api()
+            ok = await api.set_device_attribute(
+                self._device_uid, "newWind11Fanlevel", 0
+            )
+            if ok:
+                ok = await api.set_device_attribute(
+                    self._device_uid, "newWindMode", 2
+                )
         if not ok:
             await self._coordinator.async_request_refresh()
             self._refresh_device_data()
