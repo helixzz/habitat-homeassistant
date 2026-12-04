@@ -10,7 +10,7 @@
     "step": {
       "user": {
         "title": "Habitat Smart Home",
-        "description": "Enter the gateway connection details."
+        "description": "Enter the gateway connection details. Host can be an IP address or hostname (using a router hostname or DHCP reservation is recommended so IP changes won't break the connection)."
       },
       "reauth_confirm": {
         "title": "Re-authenticate cloud account",
