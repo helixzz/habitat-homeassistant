@@ -324,6 +324,22 @@ Add new model mappings in `const.py` in `MODEL_PLATFORMS` and the relevant `*_MO
 
 ## Changelog
 
+### v0.5.1 (2026-12-04)
+
+**Fix light/switch state snap-back and lag, speed up local gateway requests, and fix curtain inversion / watchdog conflicts**
+
+1. **Eliminate state snap-back & 30s sluggishness**:
+   - All gateway entities now subscribe directly to coordinator updates (`should_poll = False`) via `HabitatAvailabilityMixin`, pushing updates to HA and HomeKit Bridge immediately instead of waiting up to 30 seconds for platform polling.
+   - Fixed the uncancelled `_delayed_refresh()` race in `light.py` and `switch.py` using monotonic `_control_seq` and expected-state optimistic guarding so stale gateway cache values never bounce an already-off light back to "on".
+2. **Faster local control & lower gateway load**:
+   - `HabitatAPI` now reuses HA's shared `aiohttp.ClientSession` (TCP Keep-Alive).
+   - Added `DebouncedRefresher` to coalesce bursts of post-control refreshes into a single gateway poll.
+   - Reduced post-move curtain polling from `0.5s x 60` to `3.0s x 10` (and cancel on stop).
+3. **Fix curtain inversion loss & hardware direction watchdog conflict**:
+   - Fixed `config_flow.py` to deduplicate covers, freeze the form's `{field_key: uid}` mapping across render/submit (preventing background area/name changes from wiping `inverted_cover_uids`), and preserve offline cover selections.
+   - Switched option reload to standard `entry.add_update_listener` with a reload-fingerprint check so options are always persisted before reload without triggering reload loops on internal metadata cache writes.
+   - Defaulted `curtain_dir_watchdog` to `False` and added an "Unmanaged" (`不接管`) option to `select` so hardware `curtainDir` rewrites never override software inversion unless explicitly enabled.
+
 ### v0.5.0 (2026-11-29)
 
 **Switch & panel entity cleanup + automatic cloud room/name/label sync + dual control path (local primary, fast cloud fallback)**

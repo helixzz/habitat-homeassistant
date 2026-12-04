@@ -15,10 +15,13 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from .api import HabitatAPI
 from .const import DOMAIN, LIGHT_MODELS
 from .control import HabitatControlRouter
-from .helpers import HabitatAvailabilityMixin
+from .helpers import DebouncedRefresher, HabitatAvailabilityMixin
 from .metadata import resolve_device_area, resolve_device_name
 
 _LOGGER = logging.getLogger(__name__)
+
+# 控制后防回弹保护窗口（秒）：网关数据库回写常滞后于物理动作，窗口内不接受与期望相反的旧值
+OPTIMISTIC_GUARD_SECONDS = 10.0
 
 
 async def async_setup_entry(
@@ -34,6 +37,7 @@ async def async_setup_entry(
     coordinator: DataUpdateCoordinator = data["coordinator"]
     gateway_device_id: str = data["gateway_device_id"]
     control_router: HabitatControlRouter | None = data.get("control_router")
+    refresher: DebouncedRefresher | None = data.get("debounced_refresher")
     metadata: dict[str, Any] = data.get("cloud_metadata") or {}
     devices = coordinator.data or []
 
@@ -67,6 +71,7 @@ async def async_setup_entry(
                     device,
                     suggested_area=suggested_area,
                     control_router=control_router,
+                    refresher=refresher,
                 )
             )
     async_add_entities(lights)
@@ -87,6 +92,7 @@ class HabitatLight(HabitatAvailabilityMixin, LightEntity):
         device_data: dict,
         suggested_area: str | None = None,
         control_router: HabitatControlRouter | None = None,
+        refresher: DebouncedRefresher | None = None,
     ):
         """Initialize the light. 控制时按设备当前所属网关(childGatewayId)选 API；支持双链路云端回退。"""
         self._apis_by_uid = apis_by_uid or {}
@@ -99,10 +105,14 @@ class HabitatLight(HabitatAvailabilityMixin, LightEntity):
         self._device_data = device_data
         self._suggested_area = suggested_area
         self._control_router = control_router
+        self._refresher = refresher
         self._state = False
         self._brightness = 0
-        # 控制后一段时间内不允许多源用网关数据覆盖开关/亮度，避免界面被滞后数据改回
+        # 乐观状态保护：记录最近一次控制时间、期望状态与递增序号，彻底消除「先关→弹回开」竞态
         self._last_control_time: float = 0.0
+        self._expected_state: bool | None = None
+        self._control_seq: int = 0
+        self._refresh_task: asyncio.Task | None = None
 
         self._update_state()
 
@@ -111,28 +121,77 @@ class HabitatLight(HabitatAvailabilityMixin, LightEntity):
         for device in self._coordinator.data or []:
             if device.get("deviceUid") == self._device_uid:
                 child_uid = device.get("childGatewayId") or self._primary_uid
-                return self._apis_by_uid.get(child_uid) or self._apis_by_uid.get(self._primary_uid) or self._default_api
+                return (
+                    self._apis_by_uid.get(child_uid)
+                    or self._apis_by_uid.get(self._primary_uid)
+                    or self._default_api
+                )
         return self._apis_by_uid.get(self._primary_uid) or self._default_api
 
     def _update_state(self):
-        """Update state from device data. 控制后 10 秒内不覆盖开关/亮度，避免网关滞后数据把界面改回。"""
-        if time.monotonic() - self._last_control_time < 10.0:
-            return
+        """从网关数据更新状态：保护期内只接受已追上期望值的更新，拒绝旧缓存回弹。"""
         dev_attrs = self._device_data.get("dev_attrs", [])
+        gw_state = self._state
+        gw_brightness = self._brightness
+        has_state = False
         for attr in dev_attrs:
             attr_name = attr.get("name")
             raw = attr.get("value") if attr.get("value") is not None else attr.get("valueStr")
             if attr_name == "state":
                 try:
-                    self._state = bool(int(raw)) if raw is not None else False
+                    gw_state = bool(int(raw)) if raw is not None else False
+                    has_state = True
                 except (TypeError, ValueError):
-                    self._state = False
+                    gw_state = False
             elif attr_name == "level":
                 try:
                     val = int(float(raw)) if raw is not None else 0
-                    self._brightness = max(0, min(255, val))
+                    gw_brightness = max(0, min(255, val))
                 except (TypeError, ValueError):
-                    self._brightness = 0
+                    gw_brightness = 0
+
+        in_guard = (
+            self._last_control_time > 0.0
+            and (time.monotonic() - self._last_control_time) < OPTIMISTIC_GUARD_SECONDS
+        )
+        if in_guard and self._expected_state is not None:
+            if has_state and gw_state == self._expected_state:
+                # 网关已经追上期望状态，提前解除保护并同步亮度
+                self._last_control_time = 0.0
+                self._expected_state = None
+                self._state = gw_state
+                self._brightness = gw_brightness
+            # 网关仍停留在旧值：保持乐观状态，不把界面弹回
+            return
+
+        self._last_control_time = 0.0
+        self._expected_state = None
+        self._state = gw_state
+        self._brightness = gw_brightness
+
+    def _schedule_refresh(self) -> None:
+        """预约一次防抖合并后的网关状态刷新。"""
+        if self._refresher is not None:
+            self._refresher.schedule(2.5)
+            return
+        if self._refresh_task is not None and not self._refresh_task.done():
+            self._refresh_task.cancel()
+
+        async def _delayed() -> None:
+            try:
+                await asyncio.sleep(2.5)
+                await self._coordinator.async_request_refresh()
+            except asyncio.CancelledError:
+                return
+            finally:
+                self._refresh_task = None
+
+        self._refresh_task = self.hass.async_create_task(_delayed())
+
+    def _cancel_local_refresh(self) -> None:
+        if self._refresh_task is not None and not self._refresh_task.done():
+            self._refresh_task.cancel()
+        self._refresh_task = None
 
     @property
     def unique_id(self) -> str:
@@ -177,26 +236,30 @@ class HabitatLight(HabitatAvailabilityMixin, LightEntity):
         )
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        """Turn on the light. 立即写状态并返回，网关请求在后台执行，避免前端等半分钟才刷新开关。"""
+        """Turn on the light. 立即写状态并返回，网关请求在后台执行。"""
         level_ha = kwargs.get("brightness")
         old_state = self._state
         old_brightness = self._brightness
+        self._control_seq += 1
+        seq = self._control_seq
+        self._cancel_local_refresh()
+
         self._state = True
+        self._expected_state = True
         if level_ha is not None:
             self._brightness = level_ha
         elif not self._brightness:
             self._brightness = 255
         self._last_control_time = time.monotonic()
         self.async_write_ha_state()
-        # 不 await 网关，使服务调用立即返回；控制后 10s 内 _update_state 不覆盖，避免滞后数据改回
         self.hass.async_create_task(
-            self._send_turn_on_and_sync(level_ha, old_state, old_brightness)
+            self._send_turn_on_and_sync(seq, level_ha, old_state, old_brightness)
         )
 
     async def _send_turn_on_and_sync(
-        self, level_ha: int | None, old_state: bool, old_brightness: int
+        self, seq: int, level_ha: int | None, old_state: bool, old_brightness: int
     ) -> None:
-        """后台：发开灯指令（本地优先 + 云端快速回退），失败回滚，成功则拉取网关状态同步。"""
+        """后台：发开灯指令（本地优先 + 云端快速回退），失败回滚，成功则预约防抖刷新。"""
         if self._control_router is not None:
             success = await self._control_router.async_set_light(
                 self._device_uid,
@@ -210,51 +273,48 @@ class HabitatLight(HabitatAvailabilityMixin, LightEntity):
                 level=level_ha,
                 color_temp=None,
             )
+        if seq != self._control_seq:
+            # 期间已有更新的操作，忽略过期结果
+            return
         if not success:
+            self._last_control_time = 0.0
+            self._expected_state = None
             self._state = old_state
             self._brightness = old_brightness
             self.async_write_ha_state()
             return
-        # 延迟 4 秒再拉网关，给网关时间更新设备列表，减少用旧数据覆盖界面
-        self.hass.async_create_task(self._delayed_refresh())
-
-    async def _delayed_refresh(self) -> None:
-        """等待 4 秒后拉取网关状态并写回实体。"""
-        await asyncio.sleep(4.0)
-        await self._refresh_and_write_state()
-
-    async def _refresh_and_write_state(self) -> None:
-        """后台拉取设备数据并更新实体；本次为延迟同步，允许覆盖。"""
-        await self._coordinator.async_request_refresh()
-        self._last_control_time = 0.0
-        for device in self._coordinator.data or []:
-            if device.get("deviceUid") == self._device_uid:
-                self._device_data = device
-                self._update_state()
-                break
-        self.async_write_ha_state()
+        self._schedule_refresh()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn off the light. 立即写状态并返回，网关在后台执行。"""
         old_state = self._state
+        self._control_seq += 1
+        seq = self._control_seq
+        self._cancel_local_refresh()
+
         self._state = False
+        self._expected_state = False
         self._last_control_time = time.monotonic()
         self.async_write_ha_state()
-        self.hass.async_create_task(self._send_turn_off_and_sync(old_state))
+        self.hass.async_create_task(self._send_turn_off_and_sync(seq, old_state))
 
-    async def _send_turn_off_and_sync(self, old_state: bool) -> None:
-        """后台：发关灯指令（本地优先 + 云端快速回退），失败回滚，成功则拉取网关状态同步。"""
+    async def _send_turn_off_and_sync(self, seq: int, old_state: bool) -> None:
+        """后台：发关灯指令（本地优先 + 云端快速回退），失败回滚，成功则预约防抖刷新。"""
         if self._control_router is not None:
             success = await self._control_router.async_set_light(
                 self._device_uid, state=0
             )
         else:
             success = await self._get_api().set_light(self._device_uid, state=0)
+        if seq != self._control_seq:
+            return
         if not success:
+            self._last_control_time = 0.0
+            self._expected_state = None
             self._state = old_state
             self.async_write_ha_state()
             return
-        self.hass.async_create_task(self._delayed_refresh())
+        self._schedule_refresh()
 
     async def async_update(self) -> None:
         """Update the entity from coordinator data."""
