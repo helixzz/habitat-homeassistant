@@ -1,4 +1,9 @@
-"""共享辅助：设备属性读取、五合一面板主面板判定。"""
+"""共享辅助：设备属性读取、五合一面板主面板判定、协调器推送订阅与防抖刷新。"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
 
 from .const import PANEL_5IN1_MAIN_ATTRS
 
@@ -24,16 +29,72 @@ def is_main_panel(dev_attrs: list) -> bool:
     return False
 
 
-class HabitatAvailabilityMixin:
-    """设备在网关上离线时把实体标记为 unavailable（设备恢复后自动变回可用）。
+class DebouncedRefresher:
+    """合并多个实体在短时间内触发的网关全量刷新请求，避免并发轰炸网关 85KB 接口。"""
 
-    ⚠️ 实体必须在 setup 时**无条件创建**。如果按 `online` 在创建阶段就过滤掉，
-    设备离线期间集成根本不会创建实体，HA 只保留一个 `restored` 占位状态；
-    等设备重新上线，实体也不会自动回来 —— 必须重载集成才会恢复。
-    （现实中很常见：面板固件更新后把灯控器断电、网关重启导致 Zigbee 设备暂时掉线。）
+    def __init__(self, hass: Any, coordinator: Any, default_delay: float = 2.5) -> None:
+        self._hass = hass
+        self._coordinator = coordinator
+        self._default_delay = default_delay
+        self._task: asyncio.Task | None = None
+
+    def schedule(self, delay: float | None = None) -> None:
+        """预约一次防抖刷新：若此前已有待执行的刷新任务，取消并顺延。"""
+        wait = self._default_delay if delay is None else delay
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+
+        async def _run() -> None:
+            try:
+                await asyncio.sleep(wait)
+                await self._coordinator.async_request_refresh()
+            except asyncio.CancelledError:
+                return
+            finally:
+                self._task = None
+
+        self._task = self._hass.async_create_task(_run())
+
+    def cancel(self) -> None:
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+        self._task = None
+
+
+class HabitatAvailabilityMixin:
+    """网关实体共享基类：
+
+    1. **订阅协调器推送（`_attr_should_poll = False`）**：只要 `coordinator` 拉到新数据，
+       实体毫秒级同步给 HA 与 HomeKit Bridge，不再干等 HA 实体平台默认的 30 秒轮询周期。
+    2. **动态可用性**：设备在网关上离线时标记为 unavailable（若启用双链路且云端在线则由云端兜底）；
+       实体在 setup 时无条件创建，离线后恢复上线自动可用，无需重载集成。
     """
 
+    _attr_should_poll = False
     _device_data: dict
+
+    async def async_added_to_hass(self) -> None:
+        """加入 HA 后立刻订阅 coordinator 更新，彻底消除实体级 30 秒刷新迟滞。"""
+        await super().async_added_to_hass()
+        coordinator = getattr(self, "_coordinator", None)
+        if coordinator is not None and hasattr(coordinator, "async_add_listener"):
+            self.async_on_remove(
+                coordinator.async_add_listener(self._handle_coordinator_update)
+            )
+
+    def _handle_coordinator_update(self) -> None:
+        """收到 coordinator 新数据时更新本实体状态并推送到 HA。"""
+        coordinator = getattr(self, "_coordinator", None)
+        uid = getattr(self, "_device_uid", "")
+        if coordinator is not None and uid:
+            for device in coordinator.data or []:
+                if device.get("deviceUid") == uid:
+                    self._device_data = device
+                    if hasattr(self, "_update_state"):
+                        self._update_state()
+                    break
+        if hasattr(self, "async_write_ha_state") and getattr(self, "hass", None) is not None:
+            self.async_write_ha_state()
 
     @property
     def available(self) -> bool:

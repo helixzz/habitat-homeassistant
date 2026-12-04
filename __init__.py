@@ -46,6 +46,7 @@ from .const import (
 from .api import HabitatAPI
 from .cloud import HabitatCloudAPI, HabitatCloudCoordinator
 from .control import HabitatControlRouter
+from .helpers import DebouncedRefresher
 from .metadata import async_apply_cloud_metadata
 
 _LOGGER = logging.getLogger(__name__)
@@ -73,10 +74,48 @@ SERVICE_SYNC_METADATA_SCHEMA = vol.Schema(
 )
 
 
-def _build_apis_by_uid(entry: ConfigEntry) -> dict[str, HabitatAPI]:
-    """主网关来自 entry.data，子网关来自 entry.options.additional_gateways。每个网关使用各自的 UID/密码登录；控制时按设备 childGatewayId 选 API，设备在网关间迁移后无需重载。"""
+# 只有这些配置项变化时才自动重载集成；内部缓存写入（cloud_metadata / curtain_dir_overrides）
+# 绝不触发重载循环。
+_RELOAD_OPTION_KEYS = (
+    "inverted_cover_uids",
+    "additional_gateways",
+    CONF_POLL_INTERVAL,
+    CONF_CURTAIN_DIR_WATCHDOG,
+    CONF_DECOUPLE_PANEL_BUTTONS,
+    CONF_CLOUD_ENABLED,
+    CONF_CLOUD_TOKEN,
+    CONF_CLOUD_HOME_ID,
+    CONF_CLOUD_POLL_INTERVAL,
+    CONF_CLOUD_SYNC_METADATA,
+    CONF_CLOUD_SYNC_LABELS,
+    CONF_CLOUD_FALLBACK,
+)
+
+
+def _reload_fingerprint(entry: ConfigEntry) -> tuple:
+    """计算需要触发重载的配置指纹（含 entry.data 和 reload 相关 options）。"""
+    opts = entry.options or {}
+    return (
+        dict(entry.data or {}),
+        {k: opts.get(k) for k in _RELOAD_OPTION_KEYS},
+    )
+
+
+async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """在 HA 将新 options/data 完整落盘后触发重载，避免 OptionsFlow 内提前重载竞态。"""
+    entry_data = (hass.data.get(DOMAIN) or {}).get(entry.entry_id) or {}
+    prev = entry_data.get("_reload_fingerprint")
+    curr = _reload_fingerprint(entry)
+    if prev is not None and prev == curr:
+        return
+    await hass.config_entries.async_reload(entry.entry_id)
+
+
+def _build_apis_by_uid(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, HabitatAPI]:
+    """主网关来自 entry.data，子网关来自 entry.options.additional_gateways。复用 HA 共享连接池降低延迟。"""
     config = entry.data
     primary_uid = config.get("uid", "")
+    session = async_get_clientsession(hass)
     apis: dict[str, HabitatAPI] = {}
     primary_api = HabitatAPI(
         host=config.get("host", "172.16.33.72"),
@@ -85,6 +124,7 @@ def _build_apis_by_uid(entry: ConfigEntry) -> dict[str, HabitatAPI]:
         uid=primary_uid,
         pwd=config.get("pwd"),
         port=config.get(CONF_PORT, DEFAULT_PORT),
+        session=session,
     )
     apis[primary_uid] = primary_api
     for g in (getattr(entry, "options", None) or {}).get("additional_gateways") or []:
@@ -98,6 +138,7 @@ def _build_apis_by_uid(entry: ConfigEntry) -> dict[str, HabitatAPI]:
             uid=uid,
             pwd=g["pwd"],
             port=g.get("port", DEFAULT_PORT),
+            session=session,
         )
     return apis
 
@@ -154,8 +195,16 @@ async def _reapply_curtain_directions(
         return 0
     devices = (coordinator.data if coordinator else None) or []
 
+    inverted_uids = set((entry.options or {}).get("inverted_cover_uids") or [])
     written = 0
     for uid, value in overrides.items():
+        if uid in inverted_uids:
+            _LOGGER.warning(
+                "窗帘 %s 同时开启了硬件方向看护（curtainDir=%s）与软件反向（inverted_cover_uids），"
+                "两者可能互相抵消，建议只保留其中一种",
+                uid,
+                value,
+            )
         api = _resolve_api(uid, apis_by_uid, primary_uid, default_api, devices)
         try:
             ok = await api.set_device_attribute(uid, CURTAIN_DIR_ATTR, int(value))
@@ -424,7 +473,7 @@ async def _async_setup_cloud(
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up 栖息地 from a config entry."""
     config = entry.data
-    apis_by_uid = _build_apis_by_uid(entry)
+    apis_by_uid = _build_apis_by_uid(hass, entry)
     primary_uid = config.get("uid", "")
     api = apis_by_uid.get(primary_uid)
 
@@ -444,7 +493,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             raise UpdateFailed("Gateway returned no devices")
         if gateway_was_down:
             gateway_was_down = False
-            if (entry.options or {}).get(CONF_CURTAIN_DIR_WATCHDOG, True):
+            if (entry.options or {}).get(CONF_CURTAIN_DIR_WATCHDOG, False):
                 _LOGGER.info("网关重新上线，稍后重新下发窗帘方向")
                 hass.async_create_task(
                     _reapply_curtain_directions(hass, entry, delay=REAPPLY_DELAY)
@@ -543,18 +592,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         and bool(options.get(CONF_CLOUD_ENABLED, False)),
     )
 
+    debounced_refresher = DebouncedRefresher(hass, coordinator, default_delay=2.5)
+
     hass.data[DOMAIN][entry.entry_id] = {
         "api": api,
         "apis_by_uid": apis_by_uid,
         "primary_uid": primary_uid,
         "coordinator": coordinator,
+        "debounced_refresher": debounced_refresher,
         "gateway_device_id": gateway_device.id,
         "gateway_identifier": entry.entry_id,
         "cloud_coordinator": cloud_coordinator,
         "cloud_metadata": cloud_metadata,
         "panels_smart_only": panels_smart_only,
         "control_router": control_router,
+        "_reload_fingerprint": _reload_fingerprint(entry),
     }
+
+    # 用 HA 标准的 update_listener 在 options/data 落盘后再触发重载，彻底消除竞态
+    entry.async_on_unload(entry.add_update_listener(_async_update_listener))
 
     if cloud_coordinator is not None:
         # 与网关协调器同样的坑：没有监听者就不会继续轮询
@@ -627,8 +683,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     entry.async_on_unload(coordinator.async_add_listener(_async_check_new_devices))
 
-    # 启动时也补一次（HA 与网关一起断电重启时，「重连」事件可能观察不到）
-    if (entry.options or {}).get(CONF_CURTAIN_DIR_WATCHDOG, True):
+    # 启动时补发硬件窗帘方向（仅当用户显式开启「窗帘方向看护」时执行，默认关闭，
+    # 避免误覆盖电机方向或与软件「反向」勾选冲突）
+    if (entry.options or {}).get(CONF_CURTAIN_DIR_WATCHDOG, False):
         hass.async_create_task(
             _reapply_curtain_directions(hass, entry, delay=REAPPLY_DELAY)
         )
@@ -748,6 +805,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # 用 pop(..., None)：正常卸载时 entry.async_on_unload 已经跑过，
         # 这里只是兜底，不应该因为键缺失而抛 KeyError 让卸载失败。
         data = (hass.data.get(DOMAIN) or {}).pop(entry.entry_id, None) or {}
+        refresher = data.get("debounced_refresher")
+        if refresher is not None:
+            refresher.cancel()
         coordinator = data.get("coordinator")
         if coordinator is not None:
             await coordinator.async_shutdown()

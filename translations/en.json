@@ -39,7 +39,7 @@
     "step": {
       "init": {
         "data": {
-          "curtain_dir_watchdog": "Curtain direction watchdog (reapply saved curtain direction after gateway reconnect)",
+          "curtain_dir_watchdog": "Hardware curtain direction watchdog (off by default; only enable if you changed motor direction via the Curtain Direction select entity; do not combine with software inversion)",
           "decouple_panel_buttons": "Decouple panel buttons (multicast to smart lights instead of switching local relay; requires button groups on the panel's own gateway)",
           "poll_interval": "Local gateway polling interval (seconds)",
           "cloud_enabled": "Enable cloud account (water processor, automatic room/name sync, and cloud fallback control)",

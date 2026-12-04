@@ -27,14 +27,16 @@ class HabitatAPI:
         uid: str,
         pwd: str,
         port: int = 80,
+        session: aiohttp.ClientSession | None = None,
     ):
-        """Initialize API client."""
+        """Initialize API client. 传入共享 ClientSession 可复用 Keep-Alive 连接池，大幅降低控制延迟。"""
         self.host = host
         self.port = port
         self.access_id = access_id
         self.key = key
         self.uid = uid
         self.pwd = pwd
+        self._session = session
         if port == 80:
             self.base_url = f"http://{host}"
         else:
@@ -60,12 +62,23 @@ class HabitatAPI:
             **params
         }
         _LOGGER.debug("Request to %s: %s", url, data)
+        req_timeout = timeout or DEFAULT_TIMEOUT
         try:
-            async with aiohttp.ClientSession(timeout=timeout or DEFAULT_TIMEOUT) as session:
+            if self._session is not None and not self._session.closed:
+                async with self._session.post(
+                    url,
+                    json=data,
+                    headers={"Content-Type": "application/json"},
+                    timeout=req_timeout,
+                ) as response:
+                    result = await response.json(content_type=None)
+                    _LOGGER.debug("Response: %s", result)
+                    return result
+            async with aiohttp.ClientSession(timeout=req_timeout) as session:
                 async with session.post(
                     url, json=data, headers={"Content-Type": "application/json"}
                 ) as response:
-                    result = await response.json()
+                    result = await response.json(content_type=None)
                     _LOGGER.debug("Response: %s", result)
                     return result
         except aiohttp.ClientError as e:

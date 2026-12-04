@@ -33,9 +33,10 @@ from .metadata import resolve_device_area, resolve_device_name
 
 _LOGGER = logging.getLogger(__name__)
 
+OPTION_UNMANAGED = "不接管"
 OPTION_NORMAL = "正常"
 OPTION_REVERSED = "反向"
-OPTIONS = [OPTION_NORMAL, OPTION_REVERSED]
+OPTIONS = [OPTION_UNMANAGED, OPTION_NORMAL, OPTION_REVERSED]
 
 
 async def async_setup_entry(
@@ -130,10 +131,10 @@ class HabitatCurtainDirection(HabitatAvailabilityMixin, SelectEntity, RestoreEnt
         self._device_name = device_name
         self._device_data = device_data
         self._suggested_area = suggested_area
-        self._attr_current_option = self._gateway_option()
+        self._attr_current_option = OPTION_UNMANAGED
 
     def _gateway_option(self) -> str | None:
-        """从网关 dev_attrs 读取（通常恒为 0，仅作初值）。"""
+        """从网关 dev_attrs 读取（通常恒为 0，仅作参考）。"""
         raw = get_attr_value(self._device_data.get("dev_attrs", []), CURTAIN_DIR_ATTR)
         if raw is None:
             return None
@@ -218,9 +219,23 @@ class HabitatCurtainDirection(HabitatAvailabilityMixin, SelectEntity, RestoreEnt
         options[CONF_CURTAIN_DIR_OVERRIDES] = overrides
         self.hass.config_entries.async_update_entry(self._entry, options=options)
 
+    def _clear_override(self) -> None:
+        """清除该窗帘的硬件方向看护记录，之后启动/重连不再回写 curtainDir。"""
+        options = dict(self._entry.options or {})
+        overrides = dict(options.get(CONF_CURTAIN_DIR_OVERRIDES) or {})
+        if self._device_uid in overrides:
+            overrides.pop(self._device_uid, None)
+            options[CONF_CURTAIN_DIR_OVERRIDES] = overrides
+            self.hass.config_entries.async_update_entry(self._entry, options=options)
+
     async def async_select_option(self, option: str) -> None:
-        """写入网关 curtainDir；电机会重新校准行程。"""
+        """写入网关 curtainDir（电机会重新校准行程）；选「不接管」仅清除看护记录，不动电机。"""
         if option not in OPTIONS:
+            return
+        if option == OPTION_UNMANAGED:
+            self._clear_override()
+            self._attr_current_option = OPTION_UNMANAGED
+            self.async_write_ha_state()
             return
         value = (
             CURTAIN_DIR_REVERSED if option == OPTION_REVERSED else CURTAIN_DIR_NORMAL
@@ -237,8 +252,8 @@ class HabitatCurtainDirection(HabitatAvailabilityMixin, SelectEntity, RestoreEnt
         self.hass.async_create_task(self._delayed_refresh())
 
     async def _delayed_refresh(self) -> None:
-        """方向改变后电机通常整程运行一次，短时间内多次刷新位置。"""
-        for _ in range(8):
+        """方向改变后电机通常整程运行一次，温和刷新位置（不频繁打网关）。"""
+        for _ in range(5):
             await asyncio.sleep(5.0)
             await self._coordinator.async_request_refresh()
         self.async_write_ha_state()
