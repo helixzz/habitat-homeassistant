@@ -1,7 +1,9 @@
-"""Humidifier 平台：五合一面板新风加湿 — 湿度目标，归入 HA 原生「加湿器」类别。"""
+"""Humidifier 平台：五合一面板新风加湿 — 湿度目标与加湿开关，归入 HA 原生「加湿器」类别。"""
 
-import asyncio
+from __future__ import annotations
+
 import logging
+from typing import Any
 
 from homeassistant.components.humidifier import HumidifierEntity
 from homeassistant.config_entries import ConfigEntry
@@ -13,7 +15,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from .api import HabitatAPI
 from .const import DOMAIN, PANEL_5IN1_MODELS
 from .control import HabitatControlRouter
-from .helpers import HabitatAvailabilityMixin, get_attr_value, is_main_panel
+from .helpers import DebouncedRefresher, HabitatAvailabilityMixin, get_attr_value, is_main_panel
 from .metadata import resolve_device_area, resolve_device_name
 
 _LOGGER = logging.getLogger(__name__)
@@ -33,8 +35,9 @@ async def async_setup_entry(
     primary_uid = data.get("primary_uid", "")
     default_api: HabitatAPI = data["api"]
     coordinator: DataUpdateCoordinator = data["coordinator"]
-    gateway_device_id: str = data["gateway_device_id"]
+    gateway_identifier: str = data["gateway_identifier"]
     control_router: HabitatControlRouter | None = data.get("control_router")
+    refresher: DebouncedRefresher | None = data.get("debounced_refresher")
     metadata = data.get("cloud_metadata") or {}
     devices = coordinator.data or []
 
@@ -66,13 +69,14 @@ async def async_setup_entry(
                 primary_uid,
                 default_api,
                 coordinator,
-                gateway_device_id,
+                gateway_identifier,
                 device_uid,
                 name,
                 device,
                 enabled_default=main,
                 suggested_area=suggested_area,
                 control_router=control_router,
+                refresher=refresher,
             )
         )
 
@@ -80,7 +84,7 @@ async def async_setup_entry(
 
 
 class HabitatHumidifier(HabitatAvailabilityMixin, HumidifierEntity):
-    """五合一面板加湿器实体：当前湿度、目标湿度可读写，新风按目标加湿。"""
+    """五合一面板加湿器实体：当前湿度、目标湿度与加湿开关。"""
 
     _attr_min_humidity = 0
     _attr_max_humidity = 100
@@ -92,24 +96,26 @@ class HabitatHumidifier(HabitatAvailabilityMixin, HumidifierEntity):
         primary_uid: str,
         default_api: HabitatAPI,
         coordinator: DataUpdateCoordinator,
-        gateway_device_id: str,
+        gateway_identifier: str,
         device_uid: str,
         device_name: str,
         device_data: dict,
         enabled_default: bool = True,
         suggested_area: str | None = None,
         control_router: HabitatControlRouter | None = None,
+        refresher: DebouncedRefresher | None = None,
     ):
         self._apis_by_uid = apis_by_uid or {}
         self._primary_uid = primary_uid
         self._default_api = default_api
         self._coordinator = coordinator
-        self._gateway_device_id = gateway_device_id
+        self._gateway_identifier = gateway_identifier
         self._device_uid = device_uid
         self._device_name = device_name
         self._device_data = device_data
         self._suggested_area = suggested_area
         self._control_router = control_router
+        self._refresher = refresher
         self._attr_entity_registry_enabled_default = enabled_default
         self._update_state()
 
@@ -128,6 +134,7 @@ class HabitatHumidifier(HabitatAvailabilityMixin, HumidifierEntity):
         dev_attrs = self._device_data.get("dev_attrs", [])
         cur = get_attr_value(dev_attrs, "humidity")
         tgt = get_attr_value(dev_attrs, "newWindSetHumi")
+        hstate = get_attr_value(dev_attrs, "newWindHumidifierState")
         try:
             self._attr_current_humidity = (
                 int(cur) / 10.0 if cur is not None else None
@@ -138,8 +145,19 @@ class HabitatHumidifier(HabitatAvailabilityMixin, HumidifierEntity):
         except (TypeError, ValueError):
             self._attr_current_humidity = None
             self._attr_target_humidity = None
-        # 有目标即视为“开启”加湿逻辑
-        self._attr_is_on = self._attr_target_humidity is not None
+        if hstate is not None:
+            try:
+                self._attr_is_on = bool(int(hstate))
+            except (TypeError, ValueError):
+                self._attr_is_on = self._attr_target_humidity is not None
+        else:
+            self._attr_is_on = self._attr_target_humidity is not None
+
+    def _schedule_refresh(self) -> None:
+        if self._refresher is not None:
+            self._refresher.schedule(3.0)
+        elif self._coordinator is not None:
+            self.hass.async_create_task(self._coordinator.async_request_refresh())
 
     @property
     def unique_id(self) -> str:
@@ -157,8 +175,46 @@ class HabitatHumidifier(HabitatAvailabilityMixin, HumidifierEntity):
             manufacturer="栖息地",
             model="五合一面板",
             suggested_area=self._suggested_area,
-            via_device_id=self._gateway_device_id,
+            via_device=(DOMAIN, self._gateway_identifier),
         )
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """开启新风加湿开关（避免前端点击开关时抛 NotImplementedError）。"""
+        if self._control_router is not None:
+            ok = await self._control_router.async_set_humidifier_state(
+                self._device_uid, True
+            )
+        else:
+            ok = await self._get_api().set_device_attribute(
+                self._device_uid, "newWindHumidifierState", 1
+            )
+        if not ok:
+            await self._coordinator.async_request_refresh()
+            self._refresh_device_data()
+            self.async_write_ha_state()
+            return
+        self._attr_is_on = True
+        self.async_write_ha_state()
+        self._schedule_refresh()
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """关闭新风加湿开关（避免前端点击开关时抛 NotImplementedError）。"""
+        if self._control_router is not None:
+            ok = await self._control_router.async_set_humidifier_state(
+                self._device_uid, False
+            )
+        else:
+            ok = await self._get_api().set_device_attribute(
+                self._device_uid, "newWindHumidifierState", 0
+            )
+        if not ok:
+            await self._coordinator.async_request_refresh()
+            self._refresh_device_data()
+            self.async_write_ha_state()
+            return
+        self._attr_is_on = False
+        self.async_write_ha_state()
+        self._schedule_refresh()
 
     async def async_set_humidity(self, humidity: int) -> None:
         humi_x10 = int(round(humidity * 10))
@@ -177,7 +233,7 @@ class HabitatHumidifier(HabitatAvailabilityMixin, HumidifierEntity):
             return
         self._attr_target_humidity = float(humidity)
         self.async_write_ha_state()
-        self.hass.async_create_task(self._delay_refresh())
+        self._schedule_refresh()
 
     def _refresh_device_data(self) -> None:
         for device in self._coordinator.data or []:
@@ -185,12 +241,6 @@ class HabitatHumidifier(HabitatAvailabilityMixin, HumidifierEntity):
                 self._device_data = device
                 self._update_state()
                 break
-
-    async def _delay_refresh(self) -> None:
-        await asyncio.sleep(4.0)
-        await self._coordinator.async_request_refresh()
-        self._refresh_device_data()
-        self.async_write_ha_state()
 
     async def async_update(self) -> None:
         self._refresh_device_data()

@@ -1,0 +1,89 @@
+{
+  "entity": {
+    "fan": {
+      "fresh_air": {
+        "name": "Fresh Air"
+      }
+    }
+  },
+  "config": {
+    "step": {
+      "user": {
+        "title": "Habitat Smart Home",
+        "description": "Enter the gateway connection details. Host can be an IP address or hostname (using a router hostname or DHCP reservation is recommended so IP changes won't break the connection).",
+        "data": {
+          "host": "Gateway Host / IP",
+          "port": "Port",
+          "uid": "Gateway UID",
+          "key": "API Key",
+          "pwd": "Gateway Password"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Re-authenticate cloud account",
+        "description": "The Habitat cloud session has expired (tokens cannot be refreshed; a new SMS login is required). Confirm the phone number and submit to receive a code.",
+        "data": {
+          "cloud_mobile": "Phone number"
+        }
+      },
+      "reauth_code": {
+        "title": "Enter cloud verification code",
+        "description": "A code was sent to {mobile}.",
+        "data": {
+          "cloud_code": "SMS code"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "This Habitat gateway is already configured",
+      "reauth_successful": "Cloud account re-authenticated",
+      "reauth_failed": "Re-authentication failed"
+    },
+    "error": {
+      "cannot_connect": "Cannot connect to the gateway or cloud, check network and host",
+      "invalid_auth": "Authentication failed, check UID, Key, password or verification code",
+      "no_devices": "Gateway returned no devices; verify child devices are paired",
+      "unknown": "Unexpected error, check Home Assistant logs"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "description": "{msg}",
+        "data": {
+          "curtain_dir_watchdog": "Hardware curtain direction watchdog (off by default; only enable if you changed motor direction via the Curtain Direction select entity; do not combine with software inversion)",
+          "decouple_panel_buttons": "Decouple panel buttons (multicast to smart lights instead of switching local relay; requires button groups on the panel's own gateway)",
+          "poll_interval": "Local gateway polling interval (seconds)",
+          "cloud_enabled": "Enable cloud account (water processor, automatic room/name sync, and cloud fallback control)",
+          "cloud_mobile": "Cloud account phone number",
+          "cloud_login": "Log in / re-login to the cloud now (SMS code required)",
+          "cloud_sync_metadata": "Auto-sync rooms and device names from cloud (fills blanks only; never overwrites manual edits)",
+          "cloud_sync_labels": "Auto-add HA device labels by product type (additive only; preserves custom labels)",
+          "cloud_fallback": "Enable dual control path (local first, fast automatic fallback to cloud on failure)",
+          "cloud_poll_interval": "Cloud polling interval (seconds)",
+          "main_gateway_host": "Primary Gateway Host / IP",
+          "main_gateway_port": "Primary Gateway Port",
+          "main_gateway_uid": "Primary Gateway UID",
+          "main_gateway_key": "Primary Gateway Key",
+          "main_gateway_pwd": "Primary Gateway Password",
+          "child_gateway_host": "Child Gateway Host / IP (optional, leave blank to clear)",
+          "child_gateway_port": "Child Gateway Port",
+          "child_gateway_uid": "Child Gateway UID (optional)",
+          "child_gateway_key": "Child Gateway Key (optional)",
+          "child_gateway_pwd": "Child Gateway Password (optional)"
+        }
+      },
+      "cloud_code": {
+        "title": "Cloud login",
+        "description": "A code was sent to {mobile}. Once logged in, rooms, device names, cloud-only devices, and cloud fallback become available.",
+        "data": {
+          "cloud_code": "SMS code"
+        }
+      }
+    },
+    "error": {
+      "network": "Cannot reach the cloud, check your network",
+      "auth": "Invalid or expired verification code"
+    }
+  }
+}

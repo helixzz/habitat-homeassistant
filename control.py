@@ -323,23 +323,58 @@ class HabitatControlRouter:
             _cloud if target else None,
         )
 
+    async def async_set_ac_hvac_mode(self, device_uid: str, hvac_mode: str) -> bool:
+        """设置空调运行模式（off / cool / heat / dry / heat_cool），本地优先、云端回退。"""
+        target = self._get_cloud_target(device_uid, "AC")
+        # 实测映射：airCond3Mode 1=制冷, 2=制热, 3=除湿, 0=自动/水机默认
+        mode_map = {"cool": 1, "heat": 2, "dry": 3, "heat_cool": 0}
+
+        async def _local(api: HabitatAPI, timeout: aiohttp.ClientTimeout | None) -> bool:
+            if hvac_mode == "off":
+                return await api.set_device_attribute(
+                    device_uid, "airCondState", 0, timeout=timeout
+                )
+            ok = await api.set_device_attribute(
+                device_uid, "airCondState", 1, timeout=timeout
+            )
+            if not ok:
+                return False
+            gw_mode = mode_map.get(hvac_mode)
+            if gw_mode is not None:
+                return await api.set_device_attribute(
+                    device_uid, "airCond3Mode", gw_mode, timeout=timeout
+                )
+            return True
+
+        async def _cloud(capi: HabitatCloudAPI) -> bool:
+            assert target is not None
+            did, rid = target["device_id"], target["room_id"]
+            if hvac_mode == "off":
+                return await capi.async_set_ac_state(did, rid, False)
+            if not await capi.async_set_ac_state(did, rid, True):
+                return False
+            gw_mode = mode_map.get(hvac_mode)
+            if gw_mode in (1, 2, 3):
+                return await capi.async_set_ac_mode(did, rid, gw_mode)
+            return True
+
+        return await self._run_dual(
+            device_uid,
+            f"ac_mode({hvac_mode})",
+            _local,
+            _cloud if target else None,
+        )
+
     async def async_set_ac_fan_mode(
         self, device_uid: str, fan_mode: str, local_level: int
     ) -> bool:
         target = self._get_cloud_target(device_uid, "AC")
 
         async def _local(api: HabitatAPI, timeout: aiohttp.ClientTimeout | None) -> bool:
-            if local_level == FAN_LEVEL_AUTO:
-                ok = await api.set_device_attribute(
-                    device_uid, "airCond11Fanlevel", 0, timeout=timeout
-                )
-                if ok:
-                    ok = await api.set_device_attribute(
-                        device_uid, "airCond3Mode", 2, timeout=timeout
-                    )
-                return ok
+            # 实测网关空调自动风速为 airCond11Fanlevel=11（此前写 0 + airCond3Mode=2 会误把模式切去制热！）
+            gw_level = 11 if (fan_mode == "auto" or local_level == FAN_LEVEL_AUTO) else local_level
             return await api.set_device_attribute(
-                device_uid, "airCond11Fanlevel", local_level, timeout=timeout
+                device_uid, "airCond11Fanlevel", gw_level, timeout=timeout
             )
 
         async def _cloud(capi: HabitatCloudAPI) -> bool:
@@ -355,18 +390,51 @@ class HabitatControlRouter:
             _cloud if target else None,
         )
 
+    async def async_set_fan_state(self, device_uid: str, on: bool) -> bool:
+        target = self._get_cloud_target(device_uid, "FA")
+
+        async def _local(api: HabitatAPI, timeout: aiohttp.ClientTimeout | None) -> bool:
+            ok = await api.set_device_attribute(
+                device_uid, "newWindState", 1 if on else 0, timeout=timeout
+            )
+            if ok and not on:
+                await api.set_device_attribute(
+                    device_uid, "newWind11Fanlevel", 0, timeout=timeout
+                )
+            return ok
+
+        async def _cloud(capi: HabitatCloudAPI) -> bool:
+            assert target is not None
+            return await capi.async_set_fan_state(
+                target["device_id"], target["room_id"], on
+            )
+
+        return await self._run_dual(
+            device_uid,
+            f"fresh_air_state({on})",
+            _local,
+            _cloud if target else None,
+        )
+
     async def async_set_fan_speed(
         self, device_uid: str, level: int, *, auto: bool = False
     ) -> bool:
         target = self._get_cloud_target(device_uid, "FA")
 
         async def _local(api: HabitatAPI, timeout: aiohttp.ClientTimeout | None) -> bool:
+            if level == 0 and not auto:
+                return await api.set_device_attribute(
+                    device_uid, "newWindState", 0, timeout=timeout
+                )
+            await api.set_device_attribute(
+                device_uid, "newWindState", 1, timeout=timeout
+            )
             if auto:
                 ok = await api.set_device_attribute(
-                    device_uid, "newWind11Fanlevel", 0, timeout=timeout
+                    device_uid, "newWind11Fanlevel", 11, timeout=timeout
                 )
                 if ok:
-                    ok = await api.set_device_attribute(
+                    await api.set_device_attribute(
                         device_uid, "newWindMode", 2, timeout=timeout
                     )
                 return ok
@@ -385,6 +453,19 @@ class HabitatControlRouter:
             f"fresh_air({'auto' if auto else level})",
             _local,
             _cloud if target else None,
+        )
+
+    async def async_set_humidifier_state(self, device_uid: str, on: bool) -> bool:
+        async def _local(api: HabitatAPI, timeout: aiohttp.ClientTimeout | None) -> bool:
+            return await api.set_device_attribute(
+                device_uid, "newWindHumidifierState", 1 if on else 0, timeout=timeout
+            )
+
+        return await self._run_dual(
+            device_uid,
+            f"humidifier_state({on})",
+            _local,
+            None,
         )
 
     async def async_set_humidity(self, device_uid: str, humi_x10: int) -> bool:

@@ -1,6 +1,5 @@
 """Number platform for 栖息地智能家庭 — 五合一面板室温目标、湿度目标、空调/新风风速."""
 
-import asyncio
 import logging
 
 from homeassistant.components.number import NumberEntity
@@ -14,7 +13,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from .api import HabitatAPI
 from .const import DOMAIN, PANEL_5IN1_MODELS, FAN_LEVEL_AUTO
 from .control import HabitatControlRouter
-from .helpers import HabitatAvailabilityMixin, get_attr_value, is_main_panel
+from .helpers import DebouncedRefresher, HabitatAvailabilityMixin, get_attr_value, is_main_panel
 from .metadata import resolve_device_area, resolve_device_name
 
 _LOGGER = logging.getLogger(__name__)
@@ -31,8 +30,9 @@ async def async_setup_entry(
     primary_uid = data.get("primary_uid", "")
     default_api: HabitatAPI = data["api"]
     coordinator: DataUpdateCoordinator = data["coordinator"]
-    gateway_device_id: str = data["gateway_device_id"]
+    gateway_identifier: str = data["gateway_identifier"]
     control_router: HabitatControlRouter | None = data.get("control_router")
+    refresher: DebouncedRefresher | None = data.get("debounced_refresher")
     metadata = data.get("cloud_metadata") or {}
     devices = coordinator.data or []
 
@@ -65,7 +65,7 @@ async def async_setup_entry(
                 primary_uid,
                 default_api,
                 coordinator,
-                gateway_device_id,
+                gateway_identifier,
                 device_uid,
                 name,
                 "室温目标",
@@ -78,6 +78,7 @@ async def async_setup_entry(
                 scale=10,
                 suggested_area=suggested_area,
                 control_router=control_router,
+                refresher=refresher,
             )
         )
         numbers.append(
@@ -86,7 +87,7 @@ async def async_setup_entry(
                 primary_uid,
                 default_api,
                 coordinator,
-                gateway_device_id,
+                gateway_identifier,
                 device_uid,
                 name,
                 "湿度目标",
@@ -99,6 +100,7 @@ async def async_setup_entry(
                 scale=10,
                 suggested_area=suggested_area,
                 control_router=control_router,
+                refresher=refresher,
             )
         )
         numbers.append(
@@ -107,7 +109,7 @@ async def async_setup_entry(
                 primary_uid,
                 default_api,
                 coordinator,
-                gateway_device_id,
+                gateway_identifier,
                 device_uid,
                 name,
                 "空调风速",
@@ -122,6 +124,7 @@ async def async_setup_entry(
                 mode_value_auto=2,
                 suggested_area=suggested_area,
                 control_router=control_router,
+                refresher=refresher,
             )
         )
         if main:
@@ -131,7 +134,7 @@ async def async_setup_entry(
                     primary_uid,
                     default_api,
                     coordinator,
-                    gateway_device_id,
+                    gateway_identifier,
                     device_uid,
                     name,
                     "新风送风风速",
@@ -146,6 +149,7 @@ async def async_setup_entry(
                     mode_value_auto=2,
                     suggested_area=suggested_area,
                     control_router=control_router,
+                    refresher=refresher,
                 )
             )
 
@@ -161,7 +165,7 @@ class HabitatNumber(HabitatAvailabilityMixin, NumberEntity):
         primary_uid: str,
         default_api: HabitatAPI,
         coordinator: DataUpdateCoordinator,
-        gateway_device_id: str,
+        gateway_identifier: str,
         device_uid: str,
         device_name: str,
         entity_name: str,
@@ -177,13 +181,14 @@ class HabitatNumber(HabitatAvailabilityMixin, NumberEntity):
         mode_value_auto: int | None = None,
         suggested_area: str | None = None,
         control_router: HabitatControlRouter | None = None,
+        refresher: DebouncedRefresher | None = None,
     ):
-        """scale: 网关值 = native_value * scale（如 0.1°C 则 scale=10）。风速 7=自动时写 attr=0 并设 mode_attr=mode_value_auto。"""
+        """scale: 网关值 = native_value * scale（如 0.1°C 则 scale=10）。风速 7=自动对应网关值 11。"""
         self._apis_by_uid = apis_by_uid or {}
         self._primary_uid = primary_uid
         self._default_api = default_api
         self._coordinator = coordinator
-        self._gateway_device_id = gateway_device_id
+        self._gateway_identifier = gateway_identifier
         self._device_uid = device_uid
         self._device_name = device_name
         self._entity_name = entity_name
@@ -198,6 +203,7 @@ class HabitatNumber(HabitatAvailabilityMixin, NumberEntity):
         self._mode_value_auto = mode_value_auto
         self._suggested_area = suggested_area
         self._control_router = control_router
+        self._refresher = refresher
         # 与 Climate/Humidifier/Fan 重复，默认禁用（仅影响新注册实体，不动老用户）
         self._attr_entity_registry_enabled_default = False
         self._attr_entity_registry_visible_default = False
@@ -227,11 +233,14 @@ class HabitatNumber(HabitatAvailabilityMixin, NumberEntity):
             if self._scale != 1:
                 self._attr_native_value = v / self._scale
             else:
-                self._attr_native_value = float(v)
-                if self._mode_attr and self._mode_value_auto is not None:
-                    mode_raw = get_attr_value(dev_attrs, self._mode_attr)
-                    if mode_raw is not None and int(mode_raw) == self._mode_value_auto and v == 0:
-                        self._attr_native_value = float(FAN_LEVEL_AUTO)
+                if v == 11 and self._mode_attr:
+                    self._attr_native_value = float(FAN_LEVEL_AUTO)
+                else:
+                    self._attr_native_value = float(v)
+                    if self._mode_attr and self._mode_value_auto is not None and v == 0 and self._attr_name == "newWind11Fanlevel":
+                        mode_raw = get_attr_value(dev_attrs, self._mode_attr)
+                        if mode_raw is not None and int(mode_raw) == self._mode_value_auto:
+                            self._attr_native_value = float(FAN_LEVEL_AUTO)
         except (TypeError, ValueError):
             self._attr_native_value = None
 
@@ -271,7 +280,7 @@ class HabitatNumber(HabitatAvailabilityMixin, NumberEntity):
             manufacturer="栖息地",
             model="五合一面板",
             suggested_area=self._suggested_area,
-            via_device_id=self._gateway_device_id,
+            via_device=(DOMAIN, self._gateway_identifier),
         )
 
     async def async_set_native_value(self, value: float) -> None:
@@ -309,15 +318,7 @@ class HabitatNumber(HabitatAvailabilityMixin, NumberEntity):
         else:
             api = self._get_api()
             if self._scale == 1 and self._mode_attr and gateway_value == FAN_LEVEL_AUTO:
-                ok = await api.set_device_attribute(
-                    self._device_uid, self._attr_name, 0
-                )
-                if ok and self._mode_value_auto is not None:
-                    ok = await api.set_device_attribute(
-                        self._device_uid,
-                        self._mode_attr,
-                        self._mode_value_auto,
-                    )
+                ok = await api.set_device_attribute(self._device_uid, self._attr_name, 11)
             else:
                 ok = await api.set_device_attribute(
                     self._device_uid, self._attr_name, gateway_value
@@ -329,7 +330,10 @@ class HabitatNumber(HabitatAvailabilityMixin, NumberEntity):
             return
         self._attr_native_value = value
         self.async_write_ha_state()
-        self.hass.async_create_task(self._delay_refresh())
+        if self._refresher is not None:
+            self._refresher.schedule(3.0)
+        else:
+            self.hass.async_create_task(self._coordinator.async_request_refresh())
 
     def _refresh_device_data(self) -> None:
         for device in self._coordinator.data or []:
@@ -337,12 +341,6 @@ class HabitatNumber(HabitatAvailabilityMixin, NumberEntity):
                 self._device_data = device
                 self._update_state()
                 break
-
-    async def _delay_refresh(self) -> None:
-        await asyncio.sleep(4.0)
-        await self._coordinator.async_request_refresh()
-        self._refresh_device_data()
-        self.async_write_ha_state()
 
     async def async_update(self) -> None:
         self._refresh_device_data()

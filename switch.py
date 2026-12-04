@@ -25,7 +25,7 @@ from .const import (
     SWITCH_REAL_RELAY_INDICES,
 )
 from .control import HabitatControlRouter
-from .helpers import DebouncedRefresher, HabitatAvailabilityMixin
+from .helpers import DebouncedRefresher, HabitatAvailabilityMixin, friendly_model_name
 from .metadata import (
     has_cloud_metadata_for_device,
     resolve_channel_name,
@@ -120,7 +120,7 @@ async def async_setup_entry(
     primary_uid = data.get("primary_uid", "")
     default_api: HabitatAPI = data["api"]
     coordinator: DataUpdateCoordinator = data["coordinator"]
-    gateway_device_id: str = data["gateway_device_id"]
+    gateway_identifier: str = data["gateway_identifier"]
     control_router: HabitatControlRouter | None = data.get("control_router")
     refresher: DebouncedRefresher | None = data.get("debounced_refresher")
     metadata: dict[str, Any] = data.get("cloud_metadata") or {}
@@ -170,7 +170,7 @@ async def async_setup_entry(
                     primary_uid,
                     default_api,
                     coordinator,
-                    gateway_device_id,
+                    gateway_identifier,
                     device_uid,
                     device_name,
                     entity_name,
@@ -195,7 +195,7 @@ class HabitatSwitch(HabitatAvailabilityMixin, SwitchEntity):
         primary_uid: str,
         default_api: HabitatAPI,
         coordinator: DataUpdateCoordinator,
-        gateway_device_id: str,
+        gateway_identifier: str,
         device_uid: str,
         device_name: str,
         entity_name: str,
@@ -211,7 +211,7 @@ class HabitatSwitch(HabitatAvailabilityMixin, SwitchEntity):
         self._primary_uid = primary_uid
         self._default_api = default_api
         self._coordinator = coordinator
-        self._gateway_device_id = gateway_device_id
+        self._gateway_identifier = gateway_identifier
         self._device_uid = device_uid
         self._device_name = device_name
         self._name = entity_name
@@ -315,9 +315,9 @@ class HabitatSwitch(HabitatAvailabilityMixin, SwitchEntity):
             identifiers={(DOMAIN, self._device_uid)},
             name=self._device_name,
             manufacturer="栖息地",
-            model="智能开关",
+            model=friendly_model_name(self._device_data.get("model", ""), "智能开关"),
             suggested_area=self._suggested_area,
-            via_device_id=self._gateway_device_id,
+            via_device=(DOMAIN, self._gateway_identifier),
         )
 
     async def async_turn_on(self, **kwargs: Any) -> None:
