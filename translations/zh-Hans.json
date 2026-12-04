@@ -1,9 +1,23 @@
 {
+  "entity": {
+    "fan": {
+      "fresh_air": {
+        "name": "新风送风"
+      }
+    }
+  },
   "config": {
     "step": {
       "user": {
         "title": "栖息地智能家庭",
-        "description": "请填写网关连接信息。主机可填 IP 或主机名，建议使用路由器中为网关分配的主机名或 DHCP 保留名称，这样网关 IP 因 DHCP 变更后无需修改配置即可自动连接。"
+        "description": "请填写网关连接信息。主机可填 IP 或主机名，建议使用路由器中为网关分配的主机名或 DHCP 保留名称，这样网关 IP 因 DHCP 变更后无需修改配置即可自动连接。",
+        "data": {
+          "host": "网关主机 / IP 地址",
+          "port": "端口",
+          "uid": "网关 UID",
+          "key": "API Key",
+          "pwd": "网关密码"
+        }
       },
       "reauth_confirm": {
         "title": "重新登录云端账号",
@@ -21,16 +35,21 @@
       }
     },
     "abort": {
+      "already_configured": "该栖息地网关已添加",
       "reauth_successful": "云端账号重新登录成功",
       "reauth_failed": "重新登录失败"
     },
     "error": {
-      "unknown": "发生未知错误，请查看日志"
+      "cannot_connect": "无法连接到网关或云端，请检查网络与地址",
+      "invalid_auth": "认证失败，请检查 UID、Key、密码或验证码",
+      "no_devices": "网关未返回任何设备，请确认网关已接入子设备",
+      "unknown": "发生未知错误，请查看 HA 日志"
     }
   },
   "options": {
     "step": {
       "init": {
+        "description": "{msg}",
         "data": {
           "curtain_dir_watchdog": "硬件窗帘方向看护（默认关闭；仅当你用「窗帘方向」实体改过电机硬件方向且重启后重置时开启，勿与软件「反向」同时用）",
           "decouple_panel_buttons": "面板按键解绑（按键改发 Zigbee 组播控灯，不再切断灯控器供电；需所属网关已有按键分组）",
@@ -41,7 +60,17 @@
           "cloud_sync_metadata": "自动用云端同步房间与设备名称（仅补空白，绝不覆盖手动设置）",
           "cloud_sync_labels": "自动按设备品类追加 HA 标签（仅追加，不删除自定义标签）",
           "cloud_fallback": "启用双控制链路（本地优先，网关不可达/失败时自动快速回退云端）",
-          "cloud_poll_interval": "云端轮询间隔（秒）"
+          "cloud_poll_interval": "云端轮询间隔（秒）",
+          "main_gateway_host": "主网关主机 / IP",
+          "main_gateway_port": "主网关端口",
+          "main_gateway_uid": "主网关 UID",
+          "main_gateway_key": "主网关 Key",
+          "main_gateway_pwd": "主网关密码",
+          "child_gateway_host": "子网关主机 / IP（可选，留空清除）",
+          "child_gateway_port": "子网关端口",
+          "child_gateway_uid": "子网关 UID（可选）",
+          "child_gateway_key": "子网关 Key（可选）",
+          "child_gateway_pwd": "子网关密码（可选）"
         }
       },
       "cloud_code": {
@@ -53,7 +82,7 @@
       }
     },
     "error": {
-      "network": "无法连接云端",
+      "network": "无法连接云端，请检查网络",
       "auth": "验证码错误或已过期"
     }
   }

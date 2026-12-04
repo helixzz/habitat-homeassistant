@@ -1,7 +1,9 @@
 """Fan 平台：五合一面板主面板 — 新风送风，归入 HA 原生「风扇」类别。"""
 
-import asyncio
+from __future__ import annotations
+
 import logging
+from typing import Any
 
 from homeassistant.components.fan import FanEntity, FanEntityFeature
 from homeassistant.config_entries import ConfigEntry
@@ -13,12 +15,13 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from .api import HabitatAPI
 from .const import DOMAIN, PANEL_5IN1_MODELS
 from .control import HabitatControlRouter
-from .helpers import HabitatAvailabilityMixin, get_attr_value, is_main_panel
+from .helpers import DebouncedRefresher, HabitatAvailabilityMixin, get_attr_value, is_main_panel
 from .metadata import resolve_device_area, resolve_device_name
 
 _LOGGER = logging.getLogger(__name__)
 
 NEWWIND_PRESET_AUTO = "auto"
+NEWWIND_AUTO_RAW = 11
 # 1-6 档映射到百分比（约 16, 33, 50, 66, 83, 100）
 LEVEL_TO_PERCENT = (0, 16, 33, 50, 66, 83, 100)
 
@@ -50,8 +53,9 @@ async def async_setup_entry(
     primary_uid = data.get("primary_uid", "")
     default_api: HabitatAPI = data["api"]
     coordinator: DataUpdateCoordinator = data["coordinator"]
-    gateway_device_id: str = data["gateway_device_id"]
+    gateway_identifier: str = data["gateway_identifier"]
     control_router: HabitatControlRouter | None = data.get("control_router")
+    refresher: DebouncedRefresher | None = data.get("debounced_refresher")
     metadata = data.get("cloud_metadata") or {}
     devices = coordinator.data or []
 
@@ -82,12 +86,13 @@ async def async_setup_entry(
                 primary_uid,
                 default_api,
                 coordinator,
-                gateway_device_id,
+                gateway_identifier,
                 device_uid,
                 name,
                 device,
                 suggested_area=suggested_area,
                 control_router=control_router,
+                refresher=refresher,
             )
         )
 
@@ -99,8 +104,12 @@ class HabitatFan(HabitatAvailabilityMixin, FanEntity):
 
     _attr_translation_key = "fresh_air"
     _attr_preset_modes = [NEWWIND_PRESET_AUTO]
+    _attr_speed_count = 6
     _attr_supported_features = (
-        FanEntityFeature.SET_SPEED | FanEntityFeature.PRESET_MODE
+        FanEntityFeature.SET_SPEED
+        | FanEntityFeature.PRESET_MODE
+        | FanEntityFeature.TURN_ON
+        | FanEntityFeature.TURN_OFF
     )
 
     def __init__(
@@ -109,23 +118,25 @@ class HabitatFan(HabitatAvailabilityMixin, FanEntity):
         primary_uid: str,
         default_api: HabitatAPI,
         coordinator: DataUpdateCoordinator,
-        gateway_device_id: str,
+        gateway_identifier: str,
         device_uid: str,
         device_name: str,
         device_data: dict,
         suggested_area: str | None = None,
         control_router: HabitatControlRouter | None = None,
+        refresher: DebouncedRefresher | None = None,
     ):
         self._apis_by_uid = apis_by_uid or {}
         self._primary_uid = primary_uid
         self._default_api = default_api
         self._coordinator = coordinator
-        self._gateway_device_id = gateway_device_id
+        self._gateway_identifier = gateway_identifier
         self._device_uid = device_uid
         self._device_name = device_name
         self._device_data = device_data
         self._suggested_area = suggested_area
         self._control_router = control_router
+        self._refresher = refresher
         self._update_state()
 
     def _get_api(self) -> HabitatAPI:
@@ -141,19 +152,25 @@ class HabitatFan(HabitatAvailabilityMixin, FanEntity):
 
     def _update_state(self) -> None:
         dev_attrs = self._device_data.get("dev_attrs", [])
+        state_raw = get_attr_value(dev_attrs, "newWindState")
         level_raw = get_attr_value(dev_attrs, "newWind11Fanlevel")
         mode_raw = get_attr_value(dev_attrs, "newWindMode")
         try:
+            if state_raw is not None and int(state_raw) == 0:
+                self._attr_percentage = 0
+                self._attr_preset_mode = None
+                self._attr_is_on = False
+                return
             level = int(level_raw) if level_raw is not None else 0
             is_auto = int(mode_raw) == 2 if mode_raw is not None else False
-            if level == 0 and is_auto:
+            if level == NEWWIND_AUTO_RAW or (level == 0 and is_auto):
                 self._attr_percentage = None
                 self._attr_preset_mode = NEWWIND_PRESET_AUTO
                 self._attr_is_on = True
-            elif 0 <= level <= 6:
+            elif 1 <= level <= 6:
                 self._attr_percentage = _percentage_from_level(level)
                 self._attr_preset_mode = None
-                self._attr_is_on = level > 0
+                self._attr_is_on = True
             else:
                 self._attr_percentage = 0
                 self._attr_preset_mode = None
@@ -162,6 +179,12 @@ class HabitatFan(HabitatAvailabilityMixin, FanEntity):
             self._attr_percentage = 0
             self._attr_preset_mode = None
             self._attr_is_on = False
+
+    def _schedule_refresh(self) -> None:
+        if self._refresher is not None:
+            self._refresher.schedule(3.0)
+        elif self._coordinator is not None:
+            self.hass.async_create_task(self._coordinator.async_request_refresh())
 
     @property
     def unique_id(self) -> str:
@@ -179,14 +202,14 @@ class HabitatFan(HabitatAvailabilityMixin, FanEntity):
             manufacturer="栖息地",
             model="五合一面板",
             suggested_area=self._suggested_area,
-            via_device_id=self._gateway_device_id,
+            via_device=(DOMAIN, self._gateway_identifier),
         )
 
     async def async_turn_on(
         self,
         percentage: int | None = None,
         preset_mode: str | None = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> None:
         if preset_mode == NEWWIND_PRESET_AUTO:
             await self.async_set_preset_mode(NEWWIND_PRESET_AUTO)
@@ -194,15 +217,30 @@ class HabitatFan(HabitatAvailabilityMixin, FanEntity):
         if percentage is not None and percentage > 0:
             await self.async_set_percentage(percentage)
             return
-        # turn_on with no args: set level 1
-        await self.async_set_percentage(LEVEL_TO_PERCENT[1])
-
-    async def async_turn_off(self) -> None:
+        # 无参数开机：直接打开新风（保持原有档位或置 1 档）
         if self._control_router is not None:
-            ok = await self._control_router.async_set_fan_speed(self._device_uid, 0)
+            ok = await self._control_router.async_set_fan_state(self._device_uid, True)
         else:
             ok = await self._get_api().set_device_attribute(
-                self._device_uid, "newWind11Fanlevel", 0
+                self._device_uid, "newWindState", 1
+            )
+        if not ok:
+            await self._coordinator.async_request_refresh()
+            self._refresh_device_data()
+            self.async_write_ha_state()
+            return
+        self._attr_is_on = True
+        if not self._attr_percentage and not self._attr_preset_mode:
+            self._attr_percentage = LEVEL_TO_PERCENT[1]
+        self.async_write_ha_state()
+        self._schedule_refresh()
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        if self._control_router is not None:
+            ok = await self._control_router.async_set_fan_state(self._device_uid, False)
+        else:
+            ok = await self._get_api().set_device_attribute(
+                self._device_uid, "newWindState", 0
             )
         if not ok:
             await self._coordinator.async_request_refresh()
@@ -213,16 +251,24 @@ class HabitatFan(HabitatAvailabilityMixin, FanEntity):
         self._attr_preset_mode = None
         self._attr_is_on = False
         self.async_write_ha_state()
-        self.hass.async_create_task(self._delay_refresh())
+        self._schedule_refresh()
 
     async def async_set_percentage(self, percentage: int) -> None:
         level = _level_from_percentage(percentage)
         if self._control_router is not None:
             ok = await self._control_router.async_set_fan_speed(self._device_uid, level)
         else:
-            ok = await self._get_api().set_device_attribute(
-                self._device_uid, "newWind11Fanlevel", level
-            )
+            if level == 0:
+                ok = await self._get_api().set_device_attribute(
+                    self._device_uid, "newWindState", 0
+                )
+            else:
+                await self._get_api().set_device_attribute(
+                    self._device_uid, "newWindState", 1
+                )
+                ok = await self._get_api().set_device_attribute(
+                    self._device_uid, "newWind11Fanlevel", level
+                )
         if not ok:
             await self._coordinator.async_request_refresh()
             self._refresh_device_data()
@@ -232,7 +278,7 @@ class HabitatFan(HabitatAvailabilityMixin, FanEntity):
         self._attr_preset_mode = None
         self._attr_is_on = level > 0
         self.async_write_ha_state()
-        self.hass.async_create_task(self._delay_refresh())
+        self._schedule_refresh()
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         if preset_mode != NEWWIND_PRESET_AUTO:
@@ -243,13 +289,12 @@ class HabitatFan(HabitatAvailabilityMixin, FanEntity):
             )
         else:
             api = self._get_api()
+            await api.set_device_attribute(self._device_uid, "newWindState", 1)
             ok = await api.set_device_attribute(
-                self._device_uid, "newWind11Fanlevel", 0
+                self._device_uid, "newWind11Fanlevel", NEWWIND_AUTO_RAW
             )
             if ok:
-                ok = await api.set_device_attribute(
-                    self._device_uid, "newWindMode", 2
-                )
+                await api.set_device_attribute(self._device_uid, "newWindMode", 2)
         if not ok:
             await self._coordinator.async_request_refresh()
             self._refresh_device_data()
@@ -259,7 +304,7 @@ class HabitatFan(HabitatAvailabilityMixin, FanEntity):
         self._attr_preset_mode = NEWWIND_PRESET_AUTO
         self._attr_is_on = True
         self.async_write_ha_state()
-        self.hass.async_create_task(self._delay_refresh())
+        self._schedule_refresh()
 
     def _refresh_device_data(self) -> None:
         for device in self._coordinator.data or []:
@@ -267,12 +312,6 @@ class HabitatFan(HabitatAvailabilityMixin, FanEntity):
                 self._device_data = device
                 self._update_state()
                 break
-
-    async def _delay_refresh(self) -> None:
-        await asyncio.sleep(4.0)
-        await self._coordinator.async_request_refresh()
-        self._refresh_device_data()
-        self.async_write_ha_state()
 
     async def async_update(self) -> None:
         self._refresh_device_data()

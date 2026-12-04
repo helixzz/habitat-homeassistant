@@ -61,7 +61,12 @@ class HabitatAPI:
             "pwd": self.pwd,
             **params
         }
-        _LOGGER.debug("Request to %s: %s", url, data)
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            safe = {
+                k: ("***" if k in ("pwd", "key") and v else v)
+                for k, v in data.items()
+            }
+            _LOGGER.debug("Request to %s: %s", url, safe)
         req_timeout = timeout or DEFAULT_TIMEOUT
         try:
             if self._session is not None and not self._session.closed:

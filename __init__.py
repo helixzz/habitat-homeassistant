@@ -118,7 +118,7 @@ def _build_apis_by_uid(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, Hab
     session = async_get_clientsession(hass)
     apis: dict[str, HabitatAPI] = {}
     primary_api = HabitatAPI(
-        host=config.get("host", "172.16.33.72"),
+        host=config.get("host", ""),
         access_id=config.get("access_id", "FBee.key"),
         key=config.get("key"),
         uid=primary_uid,
@@ -683,26 +683,35 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     entry.async_on_unload(coordinator.async_add_listener(_async_check_new_devices))
 
+    bg_tasks: list[asyncio.Task] = []
+
     # 启动时补发硬件窗帘方向（仅当用户显式开启「窗帘方向看护」时执行，默认关闭，
     # 避免误覆盖电机方向或与软件「反向」勾选冲突）
     if (entry.options or {}).get(CONF_CURTAIN_DIR_WATCHDOG, False):
-        hass.async_create_task(
-            _reapply_curtain_directions(hass, entry, delay=REAPPLY_DELAY)
+        bg_tasks.append(
+            hass.async_create_task(
+                _reapply_curtain_directions(hass, entry, delay=REAPPLY_DELAY)
+            )
         )
 
     # 同理：面板固件更新/重置会清掉本地的继电器绑定，启动时补一次
     # （仅在「面板按键解绑」选项开启时执行，而且只在确认分组有效时才下发）
     if (entry.options or {}).get(CONF_DECOUPLE_PANEL_BUTTONS, False):
-        hass.async_create_task(
-            _reapply_panel_decouple(hass, entry, delay=DECOUPLE_DELAY)
+        bg_tasks.append(
+            hass.async_create_task(
+                _reapply_panel_decouple(hass, entry, delay=DECOUPLE_DELAY)
+            )
         )
 
     # 诊断：面板的按键分组是否建在它自己所属的网关上。
     # 「云端记录的网关 ≠ 设备实际网关」会让配置静默失败（App 保存转圈后报错、
     # 面板停留在出厂行为）。只告警、不修改，因此与上面的选项无关，始终执行。
-    hass.async_create_task(
-        _diagnose_panel_bindings(hass, entry, delay=DECOUPLE_DELAY)
+    bg_tasks.append(
+        hass.async_create_task(
+            _diagnose_panel_bindings(hass, entry, delay=DECOUPLE_DELAY)
+        )
     )
+    hass.data[DOMAIN][entry.entry_id]["_bg_tasks"] = bg_tasks
 
     async def _async_reapply_service(call: ServiceCall) -> None:
         """手动重新下发窗帘方向。"""
@@ -805,6 +814,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # 用 pop(..., None)：正常卸载时 entry.async_on_unload 已经跑过，
         # 这里只是兜底，不应该因为键缺失而抛 KeyError 让卸载失败。
         data = (hass.data.get(DOMAIN) or {}).pop(entry.entry_id, None) or {}
+        for task in data.get("_bg_tasks") or []:
+            if not task.done():
+                task.cancel()
         refresher = data.get("debounced_refresher")
         if refresher is not None:
             refresher.cancel()
@@ -814,4 +826,14 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         cloud_coordinator = data.get("cloud_coordinator")
         if cloud_coordinator is not None:
             await cloud_coordinator.async_shutdown()
+        # 若这是最后一个栖息地条目，注销全局服务避免残留
+        if not (hass.data.get(DOMAIN) or {}):
+            for svc in (
+                SERVICE_REAPPLY_CURTAIN_DIR,
+                SERVICE_REAPPLY_PANEL_DECOUPLE,
+                SERVICE_DIAGNOSE_PANEL_BINDINGS,
+                SERVICE_SYNC_CLOUD_METADATA,
+            ):
+                if hass.services.has_service(DOMAIN, svc):
+                    hass.services.async_remove(DOMAIN, svc)
     return unload_ok

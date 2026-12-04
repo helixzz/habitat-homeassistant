@@ -349,6 +349,22 @@ Zigbee 设备，所以这类设备必须走**厂商云端 API**。
 
 ## 更新日志
 
+### v0.5.3 (2026-12-04)
+
+**全仓库系统性质量审计修复 + 空调模式与自动风速修复**
+
+1. **修复空调模式（制冷/制热/除湿/自动/关机）与自动风速 Bug（`climate.py` + `control.py` + `cloud.py`）**
+   - 此前 `HabitatClimate` 仅声明了单一 `[HVACMode.HEAT_COOL]`、未实现 `async_set_hvac_mode()`，且设置「自动风速」时误把 `airCond3Mode` 写成了 `2`（制热！），同时读取网关实际自动风速值 `airCond11Fanlevel=11` 时错误回落为 `off`。
+   - 现完整支持 `OFF / COOL / HEAT / DRY / HEAT_COOL`（含本地网关与云端 `air_conditioning/aircond_mode_command` 双链路回退）、`TURN_ON / TURN_OFF`、正确的 `airCond11Fanlevel=11` 自动风速，并移除 HA 2025.1 已废弃的 `_enable_turn_on_off_backwards_compatibility`。
+2. **修复 P0 崩溃隐患与 HA 2025/2026 规范违规**
+   - `humidifier.py` 补全 `async_turn_on` / `async_turn_off`（此前在前端点加湿器开关直接抛 `NotImplementedError`）。
+   - `fan.py` 补全 `FanEntityFeature.TURN_ON | TURN_OFF`、`async_turn_off(**kwargs)` 与 `_attr_speed_count = 6`。
+   - 全部 9 个平台的 `DeviceInfo` 从非法参数 `via_device_id` 修复为标准 `via_device=(DOMAIN, gateway_identifier)`，并统一五合一面板等复合设备的 `DeviceInfo.model`。
+   - `sensor.py` 的 PM2.5 / PM10 单位从希腊字母 `μg/m³`（U+03BC）修复为 HA 标准 `CONCENTRATION_MICROGRAMS_PER_CUBIC_METER`（`µg/m³`，U+00B5），滤芯小时数改用 `UnitOfTime.HOURS`，环境传感器补全 `SensorStateClass.MEASUREMENT`。
+3. **完善 ConfigFlow、翻译与运维卫生**
+   - `config_flow.py` 全部错误改用标准翻译键、增加网关 `uid` 去重（防重复添加）、移除多余 `_no_covers` 假开关；补齐 `strings.json` 与中英文完整字段翻译及 `{msg}` 占位符。
+   - `api.py` 的 Debug 日志自动脱敏 `pwd` 与 `key`；`climate`/`fan`/`humidifier`/`number` 全部切到 `DebouncedRefresher`；卸载最后条目时清理后台任务与 `habitat.*` 服务；脱敏 `data-samples/searchDeviceConditionByHome.json` 样本数据；`manifest.json` 的 `integration_type` 更正为 `hub`。
+
 ### v0.5.2 (2026-12-04)
 
 **修复首次添加集成时的 `TypeError` 崩溃**
