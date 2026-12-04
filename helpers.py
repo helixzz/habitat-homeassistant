@@ -7,6 +7,35 @@ from typing import Any
 
 from .const import PANEL_5IN1_MAIN_ATTRS
 
+# 统一物理设备在不同平台上的 DeviceInfo.model，避免同一台五合一面板在
+# climate/sensor/switch 间互相覆盖型号名。
+_MODEL_DISPLAY_NAMES: dict[str, str] = {
+    "ZBW4CGJ": "色温灯",
+    "SHC-6D01-SW": "色温灯",
+    "ZT21LGJ": "电动窗帘",
+    "EC02000001": "电动窗帘",
+    "ZSW5HGJ": "五合一面板",
+    "SHC-8W01-SW": "五合一面板",
+    "SHC-4J01-SW": "五合一面板",
+    "ZSW5GGJ": "双键开关",
+    "SHC-8Q03-SW": "双键开关",
+    "ZSW5BGJ": "单键开关",
+    "SHC-8Q02-SW": "单键开关",
+    "ZWN04GJ": "1+4面板",
+    "SHC-8Q04-SW": "1+4面板",
+    "CUN01GJ": "4键情景开关",
+    "SHC-8W02-SW": "4键情景开关",
+    "JT-HS8CG": "燃气报警器",
+    "SHC-GA01-SW": "燃气报警器",
+    "8DO": "地暖控制器",
+    "XF-430": "新风机",
+}
+
+
+def friendly_model_name(raw_model: str, fallback: str) -> str:
+    """将网关型号码映射为统一中文型号名。"""
+    return _MODEL_DISPLAY_NAMES.get(raw_model or "", fallback)
+
 
 def get_attr_value(dev_attrs: list, attr_name: str):
     """从 dev_attrs 中取第一个匹配 name 的 value。"""

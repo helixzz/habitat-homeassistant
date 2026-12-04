@@ -15,7 +15,7 @@ from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import HabitatAPI, HabitatAPIError
-from .cloud import HabitatCloudAPI, HabitatCloudError
+from .cloud import HabitatCloudAPI, HabitatCloudAuthError, HabitatCloudError
 from .const import (
     CLOUD_POLL_INTERVAL_CHOICES,
     CONF_CLOUD_ENABLED,
@@ -277,19 +277,23 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     ) -> FlowResult:
         """Handle the initial step."""
         errors: dict[str, str] = {}
-        
+
         if user_input is not None:
+            uid = str(user_input.get("uid") or "").strip()
+            if uid:
+                await self.async_set_unique_id(uid)
+                self._abort_if_unique_id_configured()
             try:
                 info = await validate_input(self.hass, user_input)
-            except (ConnectionError, TimeoutError) as e:
-                errors["base"] = str(e)
-            except HabitatAPIError as e:
-                errors["base"] = str(e)
-            except ValueError as e:
-                errors["base"] = str(e)
+            except (ConnectionError, TimeoutError):
+                errors["base"] = "cannot_connect"
+            except HabitatAPIError:
+                errors["base"] = "invalid_auth"
+            except ValueError:
+                errors["base"] = "no_devices"
             except Exception:
                 _LOGGER.exception("Unexpected exception")
-                errors["base"] = "发生未知错误，请查看日志"
+                errors["base"] = "unknown"
             else:
                 return self.async_create_entry(title=info["title"], data=user_input)
 
@@ -306,6 +310,11 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return await self.async_step_reauth_confirm()
 
     def _reauth_entry(self):
+        if hasattr(self, "_get_reauth_entry"):
+            try:
+                return self._get_reauth_entry()
+            except Exception:  # noqa: BLE001
+                pass
         entry_id = (self.context or {}).get("entry_id")
         return self.hass.config_entries.async_get_entry(entry_id) if entry_id else None
 
@@ -324,7 +333,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             try:
                 await api.async_request_sms_code(mobile)
             except HabitatCloudError as err:
-                errors["base"] = str(err)
+                _LOGGER.warning("重新认证请求短信验证码失败：%s", err)
+                errors["base"] = "cannot_connect"
             else:
                 self._cloud_mobile = mobile
                 return await self.async_step_reauth_code()
@@ -351,8 +361,12 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             api = HabitatCloudAPI(async_get_clientsession(self.hass))
             try:
                 token = await api.async_login(self._cloud_mobile, code)
+            except HabitatCloudAuthError as err:
+                _LOGGER.warning("重新认证短信登录失败：%s", err)
+                errors["base"] = "invalid_auth"
             except HabitatCloudError as err:
-                errors["base"] = str(err)
+                _LOGGER.warning("重新认证连接云端失败：%s", err)
+                errors["base"] = "cannot_connect"
             else:
                 options = dict(entry.options or {})
                 options[CONF_CLOUD_TOKEN] = token
@@ -360,7 +374,6 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 options[CONF_CLOUD_MOBILE] = self._cloud_mobile
                 options[CONF_CLOUD_ENABLED] = True
                 self.hass.config_entries.async_update_entry(entry, options=options)
-                await self.hass.config_entries.async_reload(entry.entry_id)
                 return self.async_abort(reason="reauth_successful")
 
         return self.async_show_form(
@@ -419,8 +432,12 @@ class HabitatOptionsFlow(config_entries.OptionsFlow):
             api = HabitatCloudAPI(async_get_clientsession(self.hass))
             try:
                 token = await api.async_login(self._cloud_mobile, code)
+            except HabitatCloudAuthError as err:
+                _LOGGER.warning("云端登录验证码校验失败：%s", err)
+                errors["base"] = "auth"
             except HabitatCloudError as err:
-                errors["base"] = str(err)
+                _LOGGER.warning("云端登录连接失败：%s", err)
+                errors["base"] = "network"
             else:
                 options = dict(self._pending_options)
                 options[CONF_CLOUD_TOKEN] = token
@@ -520,7 +537,6 @@ class HabitatOptionsFlow(config_entries.OptionsFlow):
 
         if not covers and not self._cover_field_map:
             schema = {
-                vol.Optional("_no_covers", default=True): bool,
                 **watchdog_fields,
                 **poll_fields,
                 **cloud_fields,

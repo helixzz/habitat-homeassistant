@@ -335,6 +335,22 @@ class HabitatCloudAPI:
             self._base_cmd(device_id, room_id, "state", "1" if on else "0"),
         )
 
+    async def async_set_ac_mode(
+        self, device_id: str | int, room_id: str | int, mode: str | int
+    ) -> bool:
+        """云端设置空调模式（1=制冷 / 2=制热 / 3=除湿；注意路径为 air_conditioning 下划线）。"""
+        return await self.async_send_command(
+            "/app-apis/device/v1/air_conditioning/aircond_mode_command",
+            {
+                "node_attr_name": "mode",
+                "home_id": str(self.home_id),
+                "value": str(mode),
+                "device_id": str(device_id),
+                "room_id": str(room_id),
+                "index": -1,
+            },
+        )
+
     async def async_set_ac_temperature(
         self, device_id: str | int, room_id: str | int, temp_x10: int
     ) -> bool:

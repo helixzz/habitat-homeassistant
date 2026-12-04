@@ -324,6 +324,22 @@ Add new model mappings in `const.py` in `MODEL_PLATFORMS` and the relevant `*_MO
 
 ## Changelog
 
+### v0.5.3 (2026-12-04)
+
+**Comprehensive quality audit fixes + AC mode & auto-fan fixes**
+
+1. **Fix AC modes (Cool/Heat/Dry/Auto/Off) and auto fan speed (`climate.py`, `control.py`, `cloud.py`)**:
+   - Previously `HabitatClimate` only exposed `[HVACMode.HEAT_COOL]`, lacked `async_set_hvac_mode()`, wrote `airCond3Mode=2` (Heat!) when setting fan to auto, and misread `airCond11Fanlevel=11` as `off`.
+   - Now supports `OFF`, `COOL`, `HEAT`, `DRY`, `HEAT_COOL`, `TURN_ON`/`TURN_OFF` with dual local/cloud fallback (`air_conditioning/aircond_mode_command`), fixes `airCond11Fanlevel=11` for auto fan, and drops removed `_enable_turn_on_off_backwards_compatibility`.
+2. **Fix P0 runtime crashes & HA 2025/2026 compliance**:
+   - Added `async_turn_on` / `async_turn_off` to `HabitatHumidifier`.
+   - Added `FanEntityFeature.TURN_ON | TURN_OFF`, `**kwargs` on `async_turn_off`, and `_attr_speed_count = 6` to `HabitatFan`.
+   - Replaced invalid `via_device_id` with `via_device=(DOMAIN, gateway_identifier)` across all 9 platforms and unified `DeviceInfo.model` per physical device.
+   - Switched PM2.5/PM10 units from Greek `μg/m³` (U+03BC) to `CONCENTRATION_MICROGRAMS_PER_CUBIC_METER` (`µg/m³`, U+00B5), hours to `UnitOfTime.HOURS`, and added `SensorStateClass.MEASUREMENT` to environmental sensors.
+3. **ConfigFlow, translations, privacy & lifecycle hygiene**:
+   - Mapped all ConfigFlow/OptionsFlow errors to standard translation keys, added gateway `uid` deduplication, removed the dead `_no_covers` field, added `strings.json`, and completed all `zh-Hans`/`en` field labels and `{msg}` descriptions.
+   - Masked `pwd`/`key` in `api.py` debug logs, migrated `climate`/`fan`/`humidifier`/`number` to `DebouncedRefresher`, cancelled background tasks and removed services on last-entry unload, sanitized `data-samples/searchDeviceConditionByHome.json`, and set `integration_type: "hub"`.
+
 ### v0.5.2 (2026-12-04)
 
 **Fix `TypeError` crash on initial integration setup**

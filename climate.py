@@ -1,7 +1,9 @@
-"""Climate 平台：五合一面板空调 — 温度目标 + 空调风速，归入 HA 原生「气候」类别。"""
+"""Climate 平台：五合一面板空调 — 模式（制冷/制热/除湿/自动/关）、温度目标与风速。"""
 
-import asyncio
+from __future__ import annotations
+
 import logging
+from typing import Any
 
 from homeassistant.components.climate import (
     ClimateEntity,
@@ -16,42 +18,72 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .api import HabitatAPI
-from .const import DOMAIN, PANEL_5IN1_MODELS, FAN_LEVEL_AUTO
+from .const import DOMAIN, FAN_LEVEL_AUTO, PANEL_5IN1_MODELS
 from .control import HabitatControlRouter
-from .helpers import HabitatAvailabilityMixin, get_attr_value
+from .helpers import DebouncedRefresher, HabitatAvailabilityMixin, get_attr_value
 from .metadata import resolve_device_area, resolve_device_name
 
 _LOGGER = logging.getLogger(__name__)
 
-# 空调风速：0=关 1-6=档位 7=自动，对应 HA 气候实体的 fan_mode
+# 空调风速：off=0, 1-6 档, auto=11（实测网关与云端均使用 11 表示自动风速）
 AC_FAN_MODES = ["off", "1", "2", "3", "4", "5", "6", "auto"]
+AC_FAN_AUTO_RAW = 11
+
+# airCond3Mode <-> HVACMode（实测：1=制冷, 2=制热, 3=除湿, 0=自动/水机默认）
+_MODE_TO_HVAC = {
+    1: HVACMode.COOL,
+    2: HVACMode.HEAT,
+    3: HVACMode.DRY,
+    0: HVACMode.HEAT_COOL,
+}
+_HVAC_TO_MODE = {
+    HVACMode.COOL: 1,
+    HVACMode.HEAT: 2,
+    HVACMode.DRY: 3,
+    HVACMode.HEAT_COOL: 0,
+}
 
 
 def _fan_level_from_mode(mode: str) -> int | None:
-    """HA fan_mode -> 网关档位。'auto' 需配合 airCond3Mode=2，档位写 0。"""
+    """HA fan_mode -> 内部档位。"""
     if mode == "off":
         return 0
     if mode == "auto":
-        return FAN_LEVEL_AUTO  # 调用方写 level=0 + mode=2
+        return FAN_LEVEL_AUTO
     if mode in ("1", "2", "3", "4", "5", "6"):
         return int(mode)
     return None
 
 
 def _fan_mode_from_attrs(dev_attrs: list) -> str:
-    """从 dev_attrs 得到当前空调风速对应的 fan_mode 字符串。"""
+    """从 dev_attrs 解析空调风速：11=auto，1-6=档位，0=off。"""
     level_raw = get_attr_value(dev_attrs, "airCond11Fanlevel")
-    mode_raw = get_attr_value(dev_attrs, "airCond3Mode")
     try:
         level = int(level_raw) if level_raw is not None else 0
-        mode_auto = int(mode_raw) == 2 if mode_raw is not None else False
-        if level == 0 and mode_auto:
+        if level == AC_FAN_AUTO_RAW:
             return "auto"
-        if 0 <= level <= 6:
-            return "off" if level == 0 else str(level)
+        if 1 <= level <= 6:
+            return str(level)
     except (TypeError, ValueError):
         pass
     return "off"
+
+
+def _hvac_mode_from_attrs(dev_attrs: list) -> HVACMode:
+    """从 airCondState 和 airCond3Mode 解析当前 HVACMode。"""
+    state_raw = get_attr_value(dev_attrs, "airCondState")
+    mode_raw = get_attr_value(dev_attrs, "airCond3Mode")
+    try:
+        if state_raw is not None and int(state_raw) == 0:
+            return HVACMode.OFF
+    except (TypeError, ValueError):
+        pass
+    try:
+        if mode_raw is not None:
+            return _MODE_TO_HVAC.get(int(mode_raw), HVACMode.HEAT_COOL)
+    except (TypeError, ValueError):
+        pass
+    return HVACMode.HEAT_COOL
 
 
 async def async_setup_entry(
@@ -59,14 +91,15 @@ async def async_setup_entry(
     config_entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """为五合一面板创建 Climate 实体（室温目标 + 空调风速）。"""
+    """为五合一面板创建 Climate 实体（空调开关/模式、室温目标、风速）。"""
     data = hass.data[DOMAIN][config_entry.entry_id]
     apis_by_uid = data.get("apis_by_uid") or {}
     primary_uid = data.get("primary_uid", "")
     default_api: HabitatAPI = data["api"]
     coordinator: DataUpdateCoordinator = data["coordinator"]
-    gateway_device_id: str = data["gateway_device_id"]
+    gateway_identifier: str = data["gateway_identifier"]
     control_router: HabitatControlRouter | None = data.get("control_router")
+    refresher: DebouncedRefresher | None = data.get("debounced_refresher")
     metadata = data.get("cloud_metadata") or {}
     devices = coordinator.data or []
 
@@ -97,12 +130,13 @@ async def async_setup_entry(
                 primary_uid,
                 default_api,
                 coordinator,
-                gateway_device_id,
+                gateway_identifier,
                 device_uid,
                 name,
                 device,
                 suggested_area=suggested_area,
                 control_router=control_router,
+                refresher=refresher,
             )
         )
 
@@ -110,15 +144,20 @@ async def async_setup_entry(
 
 
 class HabitatClimate(HabitatAvailabilityMixin, ClimateEntity):
-    """五合一面板气候实体：当前温度、目标温度、空调风速；仅支持自动制热/制冷。"""
+    """五合一面板气候实体：支持关机、制冷、制热、除湿、自动（水机默认）、调温与调风速。"""
 
-    _attr_hvac_modes = [HVACMode.HEAT_COOL]
+    _attr_hvac_modes = [
+        HVACMode.OFF,
+        HVACMode.COOL,
+        HVACMode.HEAT,
+        HVACMode.DRY,
+        HVACMode.HEAT_COOL,
+    ]
     _attr_fan_modes = AC_FAN_MODES
     _attr_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_min_temp = 16.0
     _attr_max_temp = 30.0
     _attr_target_temperature_step = 0.5
-    _enable_turn_on_off_backwards_compatibility = False
 
     def __init__(
         self,
@@ -126,26 +165,31 @@ class HabitatClimate(HabitatAvailabilityMixin, ClimateEntity):
         primary_uid: str,
         default_api: HabitatAPI,
         coordinator: DataUpdateCoordinator,
-        gateway_device_id: str,
+        gateway_identifier: str,
         device_uid: str,
         device_name: str,
         device_data: dict,
         suggested_area: str | None = None,
         control_router: HabitatControlRouter | None = None,
+        refresher: DebouncedRefresher | None = None,
     ):
         self._apis_by_uid = apis_by_uid or {}
         self._primary_uid = primary_uid
         self._default_api = default_api
         self._coordinator = coordinator
-        self._gateway_device_id = gateway_device_id
+        self._gateway_identifier = gateway_identifier
         self._device_uid = device_uid
         self._device_name = device_name
         self._device_data = device_data
         self._suggested_area = suggested_area
         self._control_router = control_router
+        self._refresher = refresher
+        self._last_active_mode: HVACMode = HVACMode.COOL
         self._attr_supported_features = (
             ClimateEntityFeature.TARGET_TEMPERATURE
             | ClimateEntityFeature.FAN_MODE
+            | ClimateEntityFeature.TURN_ON
+            | ClimateEntityFeature.TURN_OFF
         )
         self._update_state()
 
@@ -171,7 +215,16 @@ class HabitatClimate(HabitatAvailabilityMixin, ClimateEntity):
             self._attr_current_temperature = None
             self._attr_target_temperature = None
         self._attr_fan_mode = _fan_mode_from_attrs(dev_attrs)
-        self._attr_hvac_mode = HVACMode.HEAT_COOL
+        mode = _hvac_mode_from_attrs(dev_attrs)
+        self._attr_hvac_mode = mode
+        if mode != HVACMode.OFF:
+            self._last_active_mode = mode
+
+    def _schedule_refresh(self) -> None:
+        if self._refresher is not None:
+            self._refresher.schedule(3.0)
+        elif self._coordinator is not None:
+            self.hass.async_create_task(self._coordinator.async_request_refresh())
 
     @property
     def unique_id(self) -> str:
@@ -189,10 +242,45 @@ class HabitatClimate(HabitatAvailabilityMixin, ClimateEntity):
             manufacturer="栖息地",
             model="五合一面板",
             suggested_area=self._suggested_area,
-            via_device_id=self._gateway_device_id,
+            via_device=(DOMAIN, self._gateway_identifier),
         )
 
-    async def async_set_temperature(self, **kwargs) -> None:
+    async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
+        """切换空调开关与制冷/制热/除湿/自动模式。"""
+        if hvac_mode not in self._attr_hvac_modes:
+            return
+        if self._control_router is not None:
+            ok = await self._control_router.async_set_ac_hvac_mode(
+                self._device_uid, str(hvac_mode)
+            )
+        else:
+            api = self._get_api()
+            if hvac_mode == HVACMode.OFF:
+                ok = await api.set_device_attribute(self._device_uid, "airCondState", 0)
+            else:
+                ok = await api.set_device_attribute(self._device_uid, "airCondState", 1)
+                if ok and hvac_mode in _HVAC_TO_MODE:
+                    ok = await api.set_device_attribute(
+                        self._device_uid, "airCond3Mode", _HVAC_TO_MODE[hvac_mode]
+                    )
+        if not ok:
+            await self._coordinator.async_request_refresh()
+            self._refresh_device_data()
+            self.async_write_ha_state()
+            return
+        self._attr_hvac_mode = hvac_mode
+        if hvac_mode != HVACMode.OFF:
+            self._last_active_mode = hvac_mode
+        self.async_write_ha_state()
+        self._schedule_refresh()
+
+    async def async_turn_on(self) -> None:
+        await self.async_set_hvac_mode(self._last_active_mode or HVACMode.HEAT_COOL)
+
+    async def async_turn_off(self) -> None:
+        await self.async_set_hvac_mode(HVACMode.OFF)
+
+    async def async_set_temperature(self, **kwargs: Any) -> None:
         target = kwargs.get("temperature")
         if target is None:
             return
@@ -212,7 +300,7 @@ class HabitatClimate(HabitatAvailabilityMixin, ClimateEntity):
             return
         self._attr_target_temperature = target
         self.async_write_ha_state()
-        self.hass.async_create_task(self._delay_refresh())
+        self._schedule_refresh()
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         level = _fan_level_from_mode(fan_mode)
@@ -223,19 +311,10 @@ class HabitatClimate(HabitatAvailabilityMixin, ClimateEntity):
                 self._device_uid, fan_mode, level
             )
         else:
-            api = self._get_api()
-            if level == FAN_LEVEL_AUTO:
-                ok = await api.set_device_attribute(
-                    self._device_uid, "airCond11Fanlevel", 0
-                )
-                if ok:
-                    ok = await api.set_device_attribute(
-                        self._device_uid, "airCond3Mode", 2
-                    )
-            else:
-                ok = await api.set_device_attribute(
-                    self._device_uid, "airCond11Fanlevel", level
-                )
+            gw_level = AC_FAN_AUTO_RAW if level == FAN_LEVEL_AUTO else level
+            ok = await self._get_api().set_device_attribute(
+                self._device_uid, "airCond11Fanlevel", gw_level
+            )
         if not ok:
             await self._coordinator.async_request_refresh()
             self._refresh_device_data()
@@ -243,7 +322,7 @@ class HabitatClimate(HabitatAvailabilityMixin, ClimateEntity):
             return
         self._attr_fan_mode = fan_mode
         self.async_write_ha_state()
-        self.hass.async_create_task(self._delay_refresh())
+        self._schedule_refresh()
 
     def _refresh_device_data(self) -> None:
         for device in self._coordinator.data or []:
@@ -251,12 +330,6 @@ class HabitatClimate(HabitatAvailabilityMixin, ClimateEntity):
                 self._device_data = device
                 self._update_state()
                 break
-
-    async def _delay_refresh(self) -> None:
-        await asyncio.sleep(4.0)
-        await self._coordinator.async_request_refresh()
-        self._refresh_device_data()
-        self.async_write_ha_state()
 
     async def async_update(self) -> None:
         self._refresh_device_data()

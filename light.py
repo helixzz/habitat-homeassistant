@@ -35,7 +35,7 @@ async def async_setup_entry(
     primary_uid = data.get("primary_uid", "")
     default_api: HabitatAPI = data["api"]
     coordinator: DataUpdateCoordinator = data["coordinator"]
-    gateway_device_id: str = data["gateway_device_id"]
+    gateway_identifier: str = data["gateway_identifier"]
     control_router: HabitatControlRouter | None = data.get("control_router")
     refresher: DebouncedRefresher | None = data.get("debounced_refresher")
     metadata: dict[str, Any] = data.get("cloud_metadata") or {}
@@ -65,7 +65,7 @@ async def async_setup_entry(
                     primary_uid,
                     default_api,
                     coordinator,
-                    gateway_device_id,
+                    gateway_identifier,
                     device_uid,
                     name,
                     device,
@@ -86,7 +86,7 @@ class HabitatLight(HabitatAvailabilityMixin, LightEntity):
         primary_uid: str,
         default_api: HabitatAPI,
         coordinator: DataUpdateCoordinator,
-        gateway_device_id: str,
+        gateway_identifier: str,
         device_uid: str,
         name: str,
         device_data: dict,
@@ -99,7 +99,7 @@ class HabitatLight(HabitatAvailabilityMixin, LightEntity):
         self._primary_uid = primary_uid
         self._default_api = default_api
         self._coordinator = coordinator
-        self._gateway_device_id = gateway_device_id
+        self._gateway_identifier = gateway_identifier
         self._device_uid = device_uid
         self._name = name
         self._device_data = device_data
@@ -232,7 +232,7 @@ class HabitatLight(HabitatAvailabilityMixin, LightEntity):
             manufacturer="栖息地",
             model="色温灯",
             suggested_area=self._suggested_area,
-            via_device_id=self._gateway_device_id,
+            via_device=(DOMAIN, self._gateway_identifier),
         )
 
     async def async_turn_on(self, **kwargs: Any) -> None:

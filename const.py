@@ -16,7 +16,7 @@ PLATFORMS = [
 ]
 
 # Default configuration
-DEFAULT_HOST = "192.168.1.100"
+DEFAULT_HOST = ""
 DEFAULT_PORT = 80
 
 # 轮询间隔（秒）。网关没有推送/长轮询接口（除 getgatewaydevice 外本地端点都是 404），
