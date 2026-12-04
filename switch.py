@@ -25,7 +25,7 @@ from .const import (
     SWITCH_REAL_RELAY_INDICES,
 )
 from .control import HabitatControlRouter
-from .helpers import HabitatAvailabilityMixin
+from .helpers import DebouncedRefresher, HabitatAvailabilityMixin
 from .metadata import (
     has_cloud_metadata_for_device,
     resolve_channel_name,
@@ -36,6 +36,7 @@ from .metadata import (
 _LOGGER = logging.getLogger(__name__)
 
 _STATE_INDEX_RE = re.compile(r"^state(\d+)$")
+OPTIMISTIC_GUARD_SECONDS = 10.0
 
 
 def _extract_state_indices(dev_attrs: list) -> list[int]:
@@ -121,6 +122,7 @@ async def async_setup_entry(
     coordinator: DataUpdateCoordinator = data["coordinator"]
     gateway_device_id: str = data["gateway_device_id"]
     control_router: HabitatControlRouter | None = data.get("control_router")
+    refresher: DebouncedRefresher | None = data.get("debounced_refresher")
     metadata: dict[str, Any] = data.get("cloud_metadata") or {}
     panels_smart_only: set[str] = data.get("panels_smart_only") or set()
     devices = coordinator.data or []
@@ -177,6 +179,7 @@ async def async_setup_entry(
                     enabled_default=enabled_default,
                     suggested_area=suggested_area,
                     control_router=control_router,
+                    refresher=refresher,
                 )
             )
 
@@ -201,6 +204,7 @@ class HabitatSwitch(HabitatAvailabilityMixin, SwitchEntity):
         enabled_default: bool = True,
         suggested_area: str | None = None,
         control_router: HabitatControlRouter | None = None,
+        refresher: DebouncedRefresher | None = None,
     ):
         """Initialize the switch. enabled_default=False 仅影响新注册实体，不影响老用户已有实体。"""
         self._apis_by_uid = apis_by_uid or {}
@@ -215,8 +219,12 @@ class HabitatSwitch(HabitatAvailabilityMixin, SwitchEntity):
         self._switch_index = switch_index
         self._suggested_area = suggested_area
         self._control_router = control_router
+        self._refresher = refresher
         self._state = False
         self._last_control_time: float = 0.0
+        self._expected_state: bool | None = None
+        self._control_seq: int = 0
+        self._refresh_task: asyncio.Task | None = None
         # 修复历史反转 Bug：同时设置 enabled_default 与 visible_default
         self._attr_entity_registry_enabled_default = enabled_default
         self._attr_entity_registry_visible_default = enabled_default
@@ -224,15 +232,54 @@ class HabitatSwitch(HabitatAvailabilityMixin, SwitchEntity):
         self._update_state()
 
     def _update_state(self):
-        """Update state from device data；控制后 10s 内不覆盖，与灯/窗帘一致。"""
-        if time.monotonic() - self._last_control_time < 10.0:
-            return
+        """从网关数据更新状态：保护期内只接受已追上期望值的更新，拒绝旧缓存回弹。"""
         dev_attrs = self._device_data.get("dev_attrs", [])
         attr_name = f"state{self._switch_index}" if self._switch_index > 0 else "state0"
+        gw_state = self._state
+        has_state = False
         for attr in dev_attrs:
             if attr.get("name") == attr_name:
-                self._state = bool(attr.get("value", 0))
+                gw_state = bool(attr.get("value", 0))
+                has_state = True
                 break
+
+        in_guard = (
+            self._last_control_time > 0.0
+            and (time.monotonic() - self._last_control_time) < OPTIMISTIC_GUARD_SECONDS
+        )
+        if in_guard and self._expected_state is not None:
+            if has_state and gw_state == self._expected_state:
+                self._last_control_time = 0.0
+                self._expected_state = None
+                self._state = gw_state
+            return
+
+        self._last_control_time = 0.0
+        self._expected_state = None
+        self._state = gw_state
+
+    def _schedule_refresh(self) -> None:
+        if self._refresher is not None:
+            self._refresher.schedule(2.5)
+            return
+        if self._refresh_task is not None and not self._refresh_task.done():
+            self._refresh_task.cancel()
+
+        async def _delayed() -> None:
+            try:
+                await asyncio.sleep(2.5)
+                await self._coordinator.async_request_refresh()
+            except asyncio.CancelledError:
+                return
+            finally:
+                self._refresh_task = None
+
+        self._refresh_task = self.hass.async_create_task(_delayed())
+
+    def _cancel_local_refresh(self) -> None:
+        if self._refresh_task is not None and not self._refresh_task.done():
+            self._refresh_task.cancel()
+        self._refresh_task = None
 
     def _get_api(self) -> HabitatAPI:
         """按设备当前所属网关解析 API，设备在网关间迁移后无需重载集成。"""
@@ -275,20 +322,32 @@ class HabitatSwitch(HabitatAvailabilityMixin, SwitchEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """先乐观更新界面，网关在后台执行。"""
+        old_state = self._state
+        self._control_seq += 1
+        seq = self._control_seq
+        self._cancel_local_refresh()
+
         self._state = True
+        self._expected_state = True
         self._last_control_time = time.monotonic()
         self.async_write_ha_state()
-        self.hass.async_create_task(self._send_switch_and_sync(1))
+        self.hass.async_create_task(self._send_switch_and_sync(seq, 1, old_state))
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """先乐观更新界面，网关在后台执行。"""
+        old_state = self._state
+        self._control_seq += 1
+        seq = self._control_seq
+        self._cancel_local_refresh()
+
         self._state = False
+        self._expected_state = False
         self._last_control_time = time.monotonic()
         self.async_write_ha_state()
-        self.hass.async_create_task(self._send_switch_and_sync(0))
+        self.hass.async_create_task(self._send_switch_and_sync(seq, 0, old_state))
 
-    async def _send_switch_and_sync(self, state: int) -> None:
-        """后台：发开关指令（支持本地优先 + 云端快速回退），失败则拉网关回滚界面。"""
+    async def _send_switch_and_sync(self, seq: int, state: int, old_state: bool) -> None:
+        """后台：发开关指令（支持本地优先 + 云端快速回退），失败则回滚，成功则预约防抖刷新。"""
         if self._control_router is not None:
             success = await self._control_router.async_set_switch(
                 self._device_uid, state, self._switch_index
@@ -297,25 +356,15 @@ class HabitatSwitch(HabitatAvailabilityMixin, SwitchEntity):
             success = await self._get_api().set_switch(
                 self._device_uid, state, self._switch_index
             )
+        if seq != self._control_seq:
+            return
         if not success:
             self._last_control_time = 0.0
-            await self._coordinator.async_request_refresh()
-            for device in self._coordinator.data or []:
-                if device.get("deviceUid") == self._device_uid:
-                    self._device_data = device
-                    self._update_state()
-                    break
+            self._expected_state = None
+            self._state = old_state
             self.async_write_ha_state()
             return
-        await asyncio.sleep(4.0)
-        await self._coordinator.async_request_refresh()
-        self._last_control_time = 0.0
-        for device in self._coordinator.data or []:
-            if device.get("deviceUid") == self._device_uid:
-                self._device_data = device
-                self._update_state()
-                break
-        self.async_write_ha_state()
+        self._schedule_refresh()
 
     async def async_update(self) -> None:
         """Update the entity from coordinator data."""
