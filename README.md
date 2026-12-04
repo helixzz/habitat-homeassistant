@@ -349,6 +349,13 @@ Zigbee 设备，所以这类设备必须走**厂商云端 API**。
 
 ## 更新日志
 
+### v0.5.2 (2026-12-04)
+
+**修复首次添加集成时的 `TypeError` 崩溃**
+
+- 移除 `config_flow.py` 中 `async_step_user` 传给 `async_show_form()` 的非法 `description` 关键字参数（HA 不支持该参数，新用户首次添加集成时会直接报 `TypeError: ConfigFlow.async_show_form() got an unexpected keyword argument 'description'`）。
+- 将主机名 / DHCP 保留地址的提示文案规范迁移至 `translations/zh-Hans.json` 与 `translations/en.json` 的 `config.step.user.description`。
+
 ### v0.5.1 (2026-12-04)
 
 **修复灯光/开关状态回弹与迟滞感 + 提升本地响应速度 + 修复窗帘正反开关失效与方向回写冲突**

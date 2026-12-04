@@ -324,6 +324,13 @@ Add new model mappings in `const.py` in `MODEL_PLATFORMS` and the relevant `*_MO
 
 ## Changelog
 
+### v0.5.2 (2026-12-04)
+
+**Fix `TypeError` crash on initial integration setup**
+
+- Removed the invalid `description` keyword argument passed to `async_show_form()` in `config_flow.py`'s `async_step_user`, which caused a `TypeError` for new users adding the integration.
+- Moved the hostname / DHCP reservation hint to `config.step.user.description` in `translations/zh-Hans.json` and `translations/en.json`.
+
 ### v0.5.1 (2026-12-04)
 
 **Fix light/switch state snap-back and lag, speed up local gateway requests, and fix curtain inversion / watchdog conflicts**
