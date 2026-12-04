@@ -62,6 +62,7 @@ async def validate_input(hass: HomeAssistant, data: dict) -> dict:
         uid=data["uid"],
         pwd=data["pwd"],
         port=data.get(CONF_PORT, DEFAULT_PORT),
+        session=async_get_clientsession(hass),
     )
     devices = await api.get_devices()
     if not devices:
@@ -180,7 +181,7 @@ def _options_data_from_input(
         CONF_CURTAIN_DIR_WATCHDOG: bool(
             user_input.get(
                 CONF_CURTAIN_DIR_WATCHDOG,
-                current_options.get(CONF_CURTAIN_DIR_WATCHDOG, True),
+                current_options.get(CONF_CURTAIN_DIR_WATCHDOG, False),
             )
         ),
         # 面板按键解绑：面板固件更新/重置会清掉本地继电器绑定，勾选后自动补发
@@ -228,10 +229,14 @@ def _get_cover_devices(hass: HomeAssistant, entry_id: str) -> list[tuple[str, st
     dev_reg = dr.async_get(hass)
     ar_reg = ar.async_get(hass)
     covers = []
+    seen_uids: set[str] = set()
     for device in coordinator.data:
         if device.get("model", "") not in COVER_MODELS:
             continue
         uid = device.get("deviceUid", "")
+        if not uid or uid in seen_uids:
+            continue
+        seen_uids.add(uid)
         gateway_name = uid
         for attr in device.get("dev_attrs", []):
             if attr.get("name") == "devName":
@@ -379,19 +384,19 @@ class HabitatOptionsFlow(config_entries.OptionsFlow):
     def __init__(self) -> None:
         self._pending_options: dict[str, Any] = {}
         self._cloud_mobile: str = ""
+        # 缓存表单展示时的 {表单字段键: device_uid} 映射，防止后台元数据同步改了房间/名称导致提交时丢失勾选
+        self._cover_field_map: dict[str, str] = {}
 
     async def _async_save_or_login(
         self, options_data: dict[str, Any], user_input: dict[str, Any]
     ) -> FlowResult:
-        """保存选项；若勾选了「登录云端账号」，则先发验证码再进入验证码步骤。"""
+        """保存选项；重载由 __init__.py 的 add_update_listener 在 options 落盘后自动触发。"""
         if not user_input.get("cloud_login"):
-            self.hass.config_entries.async_schedule_reload(self.config_entry.entry_id)
             return self.async_create_entry(title="", data=options_data)
 
         mobile = str(options_data.get(CONF_CLOUD_MOBILE) or "").strip()
         if not mobile:
             # 没填手机号就没法登录，先保存其余选项
-            self.hass.config_entries.async_schedule_reload(self.config_entry.entry_id)
             return self.async_create_entry(title="", data=options_data)
 
         api = HabitatCloudAPI(async_get_clientsession(self.hass))
@@ -399,7 +404,6 @@ class HabitatOptionsFlow(config_entries.OptionsFlow):
             await api.async_request_sms_code(mobile)
         except HabitatCloudError as err:
             _LOGGER.warning("请求云端短信验证码失败：%s", err)
-            self.hass.config_entries.async_schedule_reload(self.config_entry.entry_id)
             return self.async_create_entry(title="", data=options_data)
 
         self._pending_options = options_data
@@ -424,7 +428,6 @@ class HabitatOptionsFlow(config_entries.OptionsFlow):
                 options[CONF_CLOUD_HOME_ID] = api.home_id
                 options[CONF_CLOUD_ENABLED] = True
                 options[CONF_CLOUD_MOBILE] = self._cloud_mobile
-                self.hass.config_entries.async_schedule_reload(self.config_entry.entry_id)
                 return self.async_create_entry(title="", data=options)
 
         return self.async_show_form(
@@ -461,11 +464,12 @@ class HabitatOptionsFlow(config_entries.OptionsFlow):
             vol.Optional("child_gateway_key", default=child0.get("key", "")): str,
             vol.Optional("child_gateway_pwd", default=child0.get("pwd", "")): str,
         }
-        # 方向看护：网关不持久化 curtainDir，勾选后在网关重连/集成启动时自动补发
+        # 硬件方向看护：默认关闭，避免与上面的软件「反向」勾选冲突或误覆写电机方向；
+        # 仅当你通过「窗帘方向」实体改过电机硬件方向且重启后被重置时才开启。
         watchdog_fields = {
             vol.Optional(
                 CONF_CURTAIN_DIR_WATCHDOG,
-                default=bool(opts.get(CONF_CURTAIN_DIR_WATCHDOG, True)),
+                default=bool(opts.get(CONF_CURTAIN_DIR_WATCHDOG, False)),
             ): bool,
             vol.Optional(
                 CONF_DECOUPLE_PANEL_BUTTONS,
@@ -515,7 +519,7 @@ class HabitatOptionsFlow(config_entries.OptionsFlow):
             ): vol.In(CLOUD_POLL_INTERVAL_CHOICES),
         }
 
-        if not covers:
+        if not covers and not self._cover_field_map:
             schema = {
                 vol.Optional("_no_covers", default=True): bool,
                 **watchdog_fields,
@@ -526,7 +530,8 @@ class HabitatOptionsFlow(config_entries.OptionsFlow):
             }
             if user_input is not None:
                 new_data = _main_gateway_data_from_input(user_input, data)
-                self.hass.config_entries.async_update_entry(entry, data=new_data)
+                if new_data != data:
+                    self.hass.config_entries.async_update_entry(entry, data=new_data)
                 options_data = _options_data_from_input(user_input, list(inverted), opts)
                 return await self._async_save_or_login(options_data, user_input)
             return self.async_show_form(
@@ -534,10 +539,19 @@ class HabitatOptionsFlow(config_entries.OptionsFlow):
                 data_schema=vol.Schema(schema),
                 description_placeholders={"msg": "当前未发现窗帘设备。上方可修改主网关连接（主机/IP、端口、UID、key、密码）；下方可配置云端账号（用于水处理器、自动同步房间/名称/标签，以及双链路云端回退）与子网关。云端同步默认严格不覆盖你已手动设置过的房间与名称。"},
             )
+
         def key_for(uid: str, name: str) -> str:
             return f"反向 - {name} ({uid[-8:]})"
 
-        schema = {vol.Optional(key_for(uid, name), default=uid in inverted): bool for uid, name in covers}
+        if user_input is None:
+            self._cover_field_map = {key_for(uid, name): uid for uid, name in covers}
+        elif not self._cover_field_map:
+            self._cover_field_map = {key_for(uid, name): uid for uid, name in covers}
+
+        schema = {
+            vol.Optional(field_key, default=uid in inverted): bool
+            for field_key, uid in self._cover_field_map.items()
+        }
         schema.update(watchdog_fields)
         schema.update(poll_fields)
         schema.update(cloud_fields)
@@ -547,10 +561,16 @@ class HabitatOptionsFlow(config_entries.OptionsFlow):
 
         if user_input is not None:
             new_data = _main_gateway_data_from_input(user_input, data)
-            self.hass.config_entries.async_update_entry(entry, data=new_data)
+            if new_data != data:
+                self.hass.config_entries.async_update_entry(entry, data=new_data)
+            # 按表单渲染时的映射提取勾选结果；并保留当前暂时离线未出现在表单里的已勾选窗帘 UID
+            shown_uids = set(self._cover_field_map.values())
             inverted_cover_uids = [
-                uid for uid, name in covers
-                if user_input.get(key_for(uid, name), False)
+                uid for uid in inverted if uid not in shown_uids
+            ] + [
+                uid
+                for field_key, uid in self._cover_field_map.items()
+                if user_input.get(field_key, False)
             ]
             options_data = _options_data_from_input(user_input, inverted_cover_uids, opts)
             return await self._async_save_or_login(options_data, user_input)
