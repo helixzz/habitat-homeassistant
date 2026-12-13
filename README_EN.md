@@ -14,7 +14,7 @@ Connect your **Habitat (栖息地)** smart home system to Home Assistant with **
 
 | Device | Capabilities | Transport |
 |---|---|---|
-| Color-temp Lights (CCT) | On/Off, Brightness | Local (+ cloud fallback) |
+| Color-temp Lights (CCT) | On/Off, Brightness, **Smooth Firmware Transitions** (on by default; configurable) | Local (+ cloud fallback) |
 | Smart Switches (1/2-gang) | Ordinary-light relay On/Off (unused/smart-light channels auto-cleaned) | Local (+ cloud fallback) |
 | Motorized Curtains | Open/Close/Stop, Position, Software Inversion & Hardware Direction | Local (+ cloud fallback) |
 | Air Conditioner (5-in-1 Panel) | Off / Cool / Heat / Dry / Heat-Cool, Target Temp, 1–6 & Auto Fan | Local (+ cloud fallback) |

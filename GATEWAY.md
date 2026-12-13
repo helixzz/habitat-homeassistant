@@ -126,6 +126,8 @@ curl -s -X POST http://<网关IP>/gateway/setDeviceAttribute \
 | `ownGroupList` | 数组 | ❌ 只上行 | 按键绑定的 Zigbee 组；要改只能通过 `/group/add` 重新下发 |
 | `LCsetDirection` / `LCcurrentDirection` | int | ❌ 只上行 | 本地控制方向相关，实测两种工作模式下都是 `0`，与按键行为无关 |
 | `levelMixColorTemp` / `stateOffset` / `sectionNums` | int | — | 描述性字段 |
+| `startLoopLctLighting` | int | ✅ | **固件原生循环调光启动**：`0`=向上变亮，`1`=向下变暗；恒定速率约 `85/s`（`0→255` 约 3 秒）。**不会自己停**，走到顶/底会折返，必须配合 `stopLoopLctLighting=1` 停止 |
+| `stopLoopLctLighting` | int | ✅ | **停止循环调光**：写 `1` 立即停在当前亮度并上报（灯静止时无副作用） |
 | `devName` / `devRSSI` / `sceneState*` / `sceneLp*` | — | ❌ 只上行 | 状态上报 |
 
 > 读取这些属性时，网关的 `getgatewaydevice` 对数组属性会**返回一个指针数值**（不是数组内容），别被误导 —— 数组真实值要从日志里的设备上报报文看。

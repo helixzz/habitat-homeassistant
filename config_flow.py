@@ -30,6 +30,7 @@ from .const import (
     CONF_CURTAIN_DIR_OVERRIDES,
     CONF_CURTAIN_DIR_WATCHDOG,
     CONF_DECOUPLE_PANEL_BUTTONS,
+    CONF_DEFAULT_LIGHT_TRANSITION,
     CONF_POLL_INTERVAL,
     DEFAULT_CLOUD_POLL_INTERVAL,
     DEFAULT_HOST,
@@ -37,6 +38,8 @@ from .const import (
     DEFAULT_PORT,
     DOMAIN,
     COVER_MODELS,
+    LIGHT_TRANSITION_CHOICES,
+    LIGHT_TRANSITION_NATIVE,
     POLL_INTERVAL_CHOICES,
 )
 
@@ -98,6 +101,23 @@ def _coerce_poll_interval(value: Any) -> int:
     except (TypeError, ValueError):
         return DEFAULT_POLL_INTERVAL
     return seconds if seconds in POLL_INTERVAL_CHOICES else DEFAULT_POLL_INTERVAL
+
+
+def _coerce_light_transition(value: Any) -> str:
+    """把默认灯光渐变模式收敛到合法下拉选项。"""
+    if value is None or value == "":
+        return LIGHT_TRANSITION_NATIVE
+    s = str(value).strip()
+    if s in LIGHT_TRANSITION_CHOICES:
+        return s
+    try:
+        num = float(s)
+    except (TypeError, ValueError):
+        return LIGHT_TRANSITION_NATIVE
+    if num <= 0:
+        return "0"
+    cand = str(int(num)) if num.is_integer() else str(num)
+    return cand if cand in LIGHT_TRANSITION_CHOICES else LIGHT_TRANSITION_NATIVE
 
 
 def _coerce_cloud_interval(value: Any) -> int:
@@ -195,6 +215,14 @@ def _options_data_from_input(
             user_input.get(
                 CONF_POLL_INTERVAL,
                 current_options.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL),
+            )
+        ),
+        CONF_DEFAULT_LIGHT_TRANSITION: _coerce_light_transition(
+            user_input.get(
+                CONF_DEFAULT_LIGHT_TRANSITION,
+                current_options.get(
+                    CONF_DEFAULT_LIGHT_TRANSITION, LIGHT_TRANSITION_NATIVE
+                ),
             )
         ),
         **_cloud_options_from_input(user_input, current_options),
@@ -492,9 +520,15 @@ class HabitatOptionsFlow(config_entries.OptionsFlow):
                 default=bool(opts.get(CONF_DECOUPLE_PANEL_BUTTONS, False)),
             ): bool,
         }
-        # 轮询间隔：网关无推送接口，非 HA 发起的变更只能靠轮询发现；
-        # 间隔越短越及时，代价是更多局域网流量（设备列表约 85 KB / 次）。
+        # 轮询间隔与默认灯光渐变：
+        # 灯光默认走固件原生平滑渐变（只发启/停帧，不给网关增加压力）；用户可显式设为 0（直接跳变）。
         poll_fields = {
+            vol.Optional(
+                CONF_DEFAULT_LIGHT_TRANSITION,
+                default=_coerce_light_transition(
+                    opts.get(CONF_DEFAULT_LIGHT_TRANSITION, LIGHT_TRANSITION_NATIVE)
+                ),
+            ): vol.In(LIGHT_TRANSITION_CHOICES),
             vol.Optional(
                 CONF_POLL_INTERVAL,
                 default=_coerce_poll_interval(
