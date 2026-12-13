@@ -68,20 +68,35 @@ class HabitatAPI:
             }
             _LOGGER.debug("Request to %s: %s", url, safe)
         req_timeout = timeout or DEFAULT_TIMEOUT
+        # ⚠️ 网关内置 simple-http-server/0.12.2 对 HTTP/1.1 Keep-Alive 支持残缺：
+        # 响应既不带 Connection: close 也会在每次请求后关闭底层连接，导致复用连接池的
+        # 下一次 POST 立刻抛 aiohttp.ServerDisconnectedError！
+        # 因此：复用 HA 共享 ClientSession（省去每次新建连接池与事件循环清理开销），
+        # 但显式传 Connection: close，且对偶发 ServerDisconnectedError 自动重发一次。
+        headers = {
+            "Content-Type": "application/json",
+            "Connection": "close",
+        }
         try:
             if self._session is not None and not self._session.closed:
-                async with self._session.post(
-                    url,
-                    json=data,
-                    headers={"Content-Type": "application/json"},
-                    timeout=req_timeout,
-                ) as response:
-                    result = await response.json(content_type=None)
-                    _LOGGER.debug("Response: %s", result)
-                    return result
+                for attempt in range(2):
+                    try:
+                        async with self._session.post(
+                            url,
+                            json=data,
+                            headers=headers,
+                            timeout=req_timeout,
+                        ) as response:
+                            result = await response.json(content_type=None)
+                            _LOGGER.debug("Response: %s", result)
+                            return result
+                    except aiohttp.ServerDisconnectedError:
+                        if attempt == 0:
+                            continue
+                        raise
             async with aiohttp.ClientSession(timeout=req_timeout) as session:
                 async with session.post(
-                    url, json=data, headers={"Content-Type": "application/json"}
+                    url, json=data, headers=headers
                 ) as response:
                     result = await response.json(content_type=None)
                     _LOGGER.debug("Response: %s", result)
