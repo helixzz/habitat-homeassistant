@@ -1,7 +1,7 @@
 {
   "domain": "habitat",
   "name": "栖息地智能家庭",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "codeowners": [
     "@helixzz"
   ],

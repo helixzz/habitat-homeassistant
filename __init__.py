@@ -29,6 +29,7 @@ from .const import (
     CONF_CURTAIN_DIR_OVERRIDES,
     CONF_CURTAIN_DIR_WATCHDOG,
     CONF_DECOUPLE_PANEL_BUTTONS,
+    CONF_DEFAULT_LIGHT_TRANSITION,
     CONF_POLL_INTERVAL,
     CURTAIN_DIR_ATTR,
     DECOUPLE_DELAY,
@@ -46,7 +47,7 @@ from .const import (
 from .api import HabitatAPI
 from .cloud import HabitatCloudAPI, HabitatCloudCoordinator
 from .control import HabitatControlRouter
-from .helpers import DebouncedRefresher
+from .helpers import DebouncedRefresher, GatewayRateLimiter
 from .metadata import async_apply_cloud_metadata
 
 _LOGGER = logging.getLogger(__name__)
@@ -82,6 +83,7 @@ _RELOAD_OPTION_KEYS = (
     CONF_POLL_INTERVAL,
     CONF_CURTAIN_DIR_WATCHDOG,
     CONF_DECOUPLE_PANEL_BUTTONS,
+    CONF_DEFAULT_LIGHT_TRANSITION,
     CONF_CLOUD_ENABLED,
     CONF_CLOUD_TOKEN,
     CONF_CLOUD_HOME_ID,
@@ -593,6 +595,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
 
     debounced_refresher = DebouncedRefresher(hass, coordinator, default_delay=2.5)
+    light_rate_limiter = GatewayRateLimiter()
 
     hass.data[DOMAIN][entry.entry_id] = {
         "api": api,
@@ -600,6 +603,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "primary_uid": primary_uid,
         "coordinator": coordinator,
         "debounced_refresher": debounced_refresher,
+        "light_rate_limiter": light_rate_limiter,
         "gateway_device_id": gateway_device.id,
         "gateway_identifier": entry.entry_id,
         "cloud_coordinator": cloud_coordinator,

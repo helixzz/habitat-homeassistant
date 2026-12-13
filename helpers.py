@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any
 
-from .const import PANEL_5IN1_MAIN_ATTRS
+from .const import FADE_GATEWAY_MAX_HZ, PANEL_5IN1_MAIN_ATTRS
 
 # 统一物理设备在不同平台上的 DeviceInfo.model，避免同一台五合一面板在
 # climate/sensor/switch 间互相覆盖型号名。
@@ -88,6 +89,33 @@ class DebouncedRefresher:
         if self._task is not None and not self._task.done():
             self._task.cancel()
         self._task = None
+
+
+class GatewayRateLimiter:
+    """单网关软件步进全局限速器（挂在 config entry 上，不绑死模块级全局 Lock）。
+
+    仅在用户显式传了超长 transition、不得不走软件步进时使用；固件原生循环调光
+    只发启/停帧，不经过此限速。按网关 UID 独立限流，多台网关互不干扰。
+    """
+
+    def __init__(self, max_hz: float = FADE_GATEWAY_MAX_HZ) -> None:
+        self._min_interval = 1.0 / max(0.5, float(max_hz))
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._next_slot: dict[str, float] = {}
+
+    async def acquire(self, gateway_uid: str) -> None:
+        key = gateway_uid or "_default"
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[key] = lock
+        async with lock:
+            now = time.monotonic()
+            slot = self._next_slot.get(key, 0.0)
+            if slot > now:
+                await asyncio.sleep(slot - now)
+                now = time.monotonic()
+            self._next_slot[key] = now + self._min_interval
 
 
 class HabitatAvailabilityMixin:

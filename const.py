@@ -64,6 +64,39 @@ MODEL_PLATFORMS = {
     "JT-HS8CG": Platform.SENSOR,    # 燃气报警器
 }
 
+# Light transition（灯光平滑渐变）配置与固件通道常量
+# 灯具固件内置「循环调光」通道：startLoopLctLighting (0=变亮, 1=变暗) + stopLoopLctLighting=1，
+# 固件以约 85/秒（0→255 约 3 秒）的恒定速率平滑渐变，只耗 3 条 Zigbee 帧，不会压垮网关。
+# 默认全部开启平滑渐变；用户可在集成选项中设为「0（直接跳变）」或在调用服务时传 transition=0。
+CONF_DEFAULT_LIGHT_TRANSITION = "default_light_transition"
+# 默认渐变模式：native（随固件自然速率约 0~3 秒内平滑完成，0 网关步进压力），
+# 或显式选 0（关闭，直接跳变）、1.0 / 2.0 / 3.0 / 5.0 秒等固定时长。
+DEFAULT_LIGHT_TRANSITION_SECONDS = 1.5
+LIGHT_TRANSITION_CHOICES: dict[str, str] = {
+    "native": "平滑渐变（随固件自然速率，最稳妥，推荐）",
+    "0": "关闭（直接跳变，不渐变）",
+    "1": "约 1 秒（快于 1 秒按 1 秒计）",
+    "2": "约 2 秒",
+    "3": "约 3 秒",
+    "5": "约 5 秒（柔和慢渐）",
+}
+LIGHT_TRANSITION_NATIVE = "native"
+
+LOOP_START_ATTR = "startLoopLctLighting"
+LOOP_STOP_ATTR = "stopLoopLctLighting"
+LOOP_DIR_UP = 0
+LOOP_DIR_DOWN = 1
+LOOP_RATE_PER_SEC = 85.0  # 固件实测速率：约 85（0-255 刻度）/秒
+LOOP_START_LATENCY = 0.05  # 启动指令到实际亮度变化的微延迟
+
+# 当用户显式要求比固件更慢的渐变（如 transition=10s/30s）时，固件无法放慢，只能退回
+# 温和的软件步进。为防止多灯并发写网关压垮协调器（见 GATEWAY.md §10），严格限流：
+FADE_STEP_MIN_RAW = 4
+FADE_MIN_LEVEL = 1
+FADE_PER_LIGHT_MAX_HZ = 2.5   # 单盏灯软件步进不超过 2.5 步/秒
+FADE_GATEWAY_MAX_HZ = 6.0     # 单台网关所有灯合计不超过 6 步/秒（绝不打爆网关）
+FADE_MAX_STEPS = 25           # 单次软件渐变最多拆成 25 步
+
 # Single source of truth: model lists per platform (gateway returns these model strings)
 LIGHT_MODELS = ["ZBW4CGJ", "SHC-6D01-SW"]
 SWITCH_MODELS = [
