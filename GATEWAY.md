@@ -10,7 +10,11 @@
 
 ## 1. 本地 HTTP 接口
 
-网关 `80` 端口是**无鉴权**的本地控制接口（[见第 6 节](#6-安全注意)）。请求体统一为：
+网关 `80` 端口是**无鉴权**的本地控制接口（[见第 6 节](#6-安全注意)），服务端为 `simple-http-server/0.12.2`（HTTP/1.1）。
+
+> ⚠️ **Keep-Alive 断连坑（实测）**：`simple-http-server/0.12.2` 响应**不返回 `Connection: close`，但实际会在请求后关闭 TCP 连接**。若客户端启用连接池复用连续发两次 `POST`，第二条请求会直接抛 `aiohttp.ServerDisconnectedError`！请求务必带上 `Connection: close`。
+
+请求体统一为：
 
 ```json
 {

@@ -724,7 +724,12 @@ class HabitatLight(HabitatAvailabilityMixin, LightEntity):
                 )
 
         if not success and not self._is_stale(seq):
-            success = await self._send_direct_light(state=1, level=level_ha)
+            # 在开灯且已设定亮度时，单独写 level 会触发网关 attr_set_level_withOnOff（自动开灯+设亮度），
+            # 不需要重复发 state=1（还能少发 1 条请求、避免连续 POST 竞态）
+            if level_ha is not None:
+                success = await self._send_direct_light(state=None, level=level_ha)
+            else:
+                success = await self._send_direct_light(state=1, level=None)
 
         if self._is_stale(seq):
             return

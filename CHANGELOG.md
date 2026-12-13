@@ -1,5 +1,15 @@
 # 更新日志 / Changelog
 
+### v0.5.6 (2026-12-13)
+
+**修复真机实测挖出的网关 `simple-http-server` Keep-Alive 断连 Bug**
+
+感谢真实书房灯具端到端测试暴露出一个极隐蔽的底层协议坑：
+- **根因**：栖息地网关内置的 `simple-http-server/0.12.2` 在 HTTP/1.1 响应中**既不返回 `Connection: close`、处理完又会关闭连接**。`v0.5.1` 引入共享 `aiohttp.ClientSession` 连接池后，连续发送两条指令（例如 `transition: 0` 时先发 `state=1` 紧接发 `level=90`，或连按 `startLoop` + `stopLoop`）第二条必定命中 `aiohttp.ServerDisconnectedError`，导致亮度调节静默丢掉！
+- **修复**：
+  1. `api.py` 仍复用 HA 共享 `ClientSession`（免去每次新建连接池的开销），但请求头显式携带 `Connection: close`，并对偶发 `ServerDisconnectedError` 自动重试 1 次。
+  2. `light.py` 直接跳变调节亮度时（`level_ha is not None`）不再先发 `state=1`，直接写 `level`（实测网关走 `attr_set_level_withOnOff` 会同步点亮并设亮度，指令数减半）。
+
 ### v0.5.5 (2026-12-13)
 
 **新风档位可视化与操控优化（新增直选实体 + 修复预设模式与状态误判）**
