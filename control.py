@@ -426,20 +426,14 @@ class HabitatControlRouter:
                 return await api.set_device_attribute(
                     device_uid, "newWindState", 0, timeout=timeout
                 )
-            await api.set_device_attribute(
+            if not await api.set_device_attribute(
                 device_uid, "newWindState", 1, timeout=timeout
-            )
-            if auto:
-                ok = await api.set_device_attribute(
-                    device_uid, "newWind11Fanlevel", 11, timeout=timeout
-                )
-                if ok:
-                    await api.set_device_attribute(
-                        device_uid, "newWindMode", 2, timeout=timeout
-                    )
-                return ok
+            ):
+                return False
+            # 实测自动风速由 newWind11Fanlevel=11 单独决定，不应误写 newWindMode=2
+            gw_level = 11 if auto else level
             return await api.set_device_attribute(
-                device_uid, "newWind11Fanlevel", level, timeout=timeout
+                device_uid, "newWind11Fanlevel", gw_level, timeout=timeout
             )
 
         async def _cloud(capi: HabitatCloudAPI) -> bool:

@@ -18,7 +18,7 @@ Connect your **Habitat (栖息地)** smart home system to Home Assistant with **
 | Smart Switches (1/2-gang) | Ordinary-light relay On/Off (unused/smart-light channels auto-cleaned) | Local (+ cloud fallback) |
 | Motorized Curtains | Open/Close/Stop, Position, Software Inversion & Hardware Direction | Local (+ cloud fallback) |
 | Air Conditioner (5-in-1 Panel) | Off / Cool / Heat / Dry / Heat-Cool, Target Temp, 1–6 & Auto Fan | Local (+ cloud fallback) |
-| Fresh Air & Humidifier (Main Panel) | On/Off, Speed 1–6 / Auto, Target Humidity & Humidifier Switch, Filter Hours | Local (+ cloud fallback) |
+| Fresh Air & Humidifier (Main Panel) | On/Off, Speed 1–6 / Auto + **Fresh Air Gear** selector, Humidifier Switch & Target Humidity, Filter Hours | Local (+ cloud fallback) |
 | 5-in-1 Environment Sensors | Temperature, Humidity, PM2.5, PM10, CO₂, AQI, Floor Heating State | Local |
 | Gas Alarm | Alarm State, Gas Concentration | Local |
 | 4-in-1 Water Processor (`SHX-ECL1-V1`) | 14 read-only sensors (TDS, flow, usage, 3 filter lives, hardness, etc.) | Cloud |

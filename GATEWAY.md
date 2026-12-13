@@ -128,6 +128,8 @@ curl -s -X POST http://<网关IP>/gateway/setDeviceAttribute \
 | `levelMixColorTemp` / `stateOffset` / `sectionNums` | int | — | 描述性字段 |
 | `startLoopLctLighting` | int | ✅ | **固件原生循环调光启动**：`0`=向上变亮，`1`=向下变暗；恒定速率约 `85/s`（`0→255` 约 3 秒）。**不会自己停**，走到顶/底会折返，必须配合 `stopLoopLctLighting=1` 停止 |
 | `stopLoopLctLighting` | int | ✅ | **停止循环调光**：写 `1` 立即停在当前亮度并上报（灯静止时无副作用） |
+| `newWindState` / `newWind11Fanlevel` / `newWindHumidifierState` | int | ✅ | 主五合一面板全屋新风控制：`newWindState` (`0`/`1`) 开关，`newWind11Fanlevel` (`1`~`6` 手动档位，`11` 自动挡)，`newWindHumidifierState` (`0`/`1`) 中央加湿开关。⚠️ `newWindMode` 与自动风速无关（实测自动挡时主面板 `newWindMode=1`、副面板 `2`），切自动不要写 `newWindMode=2` |
+| `airCondState` / `airCond3Mode` / `airCond11Fanlevel` | int | ✅ | 五合一面板空调：`airCondState` (`0`/`1`)，`airCond3Mode` (`0`=水机自动, `1`=制冷, `2`=制热, `3`=除湿)，`airCond11Fanlevel` (`0`=关, `1`~`6`=档位, `11`=自动) |
 | `devName` / `devRSSI` / `sceneState*` / `sceneLp*` | — | ❌ 只上行 | 状态上报 |
 
 > 读取这些属性时，网关的 `getgatewaydevice` 对数组属性会**返回一个指针数值**（不是数组内容），别被误导 —— 数组真实值要从日志里的设备上报报文看。

@@ -238,9 +238,8 @@ class HabitatNumber(HabitatAvailabilityMixin, NumberEntity):
                 else:
                     self._attr_native_value = float(v)
                     if self._mode_attr and self._mode_value_auto is not None and v == 0 and self._attr_name == "newWind11Fanlevel":
-                        mode_raw = get_attr_value(dev_attrs, self._mode_attr)
-                        if mode_raw is not None and int(mode_raw) == self._mode_value_auto:
-                            self._attr_native_value = float(FAN_LEVEL_AUTO)
+                        # 仅当没有 11 值时才用旧固件兼容字段判断
+                        pass
         except (TypeError, ValueError):
             self._attr_native_value = None
 
