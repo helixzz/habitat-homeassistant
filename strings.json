@@ -2,7 +2,15 @@
   "entity": {
     "fan": {
       "fresh_air": {
-        "name": "Fresh Air"
+        "name": "Fresh Air",
+        "state_attributes": {
+          "preset_mode": {
+            "state": {
+              "auto": "Auto",
+              "manual": "Manual"
+            }
+          }
+        }
       }
     }
   },

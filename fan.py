@@ -11,6 +11,11 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.util.percentage import (
+    percentage_to_ranged_value,
+    ranged_value_to_percentage,
+)
+from homeassistant.util.scaling import int_states_in_range
 
 from .api import HabitatAPI
 from .const import DOMAIN, PANEL_5IN1_MODELS
@@ -21,25 +26,39 @@ from .metadata import resolve_device_area, resolve_device_name
 _LOGGER = logging.getLogger(__name__)
 
 NEWWIND_PRESET_AUTO = "auto"
+NEWWIND_PRESET_MANUAL = "manual"
 NEWWIND_AUTO_RAW = 11
-# 1-6 档映射到百分比（约 16, 33, 50, 66, 83, 100）
-LEVEL_TO_PERCENT = (0, 16, 33, 50, 66, 83, 100)
+SPEED_RANGE = (1, 6)  # 1~6 档
 
 
 def _level_from_percentage(percentage: int) -> int:
-    """0 -> 0, 1-100 -> 1-6 档。"""
+    """将 HA 百分比映射回 0 / 1..6 档（与 HA 标准 ranged_value 保持一致）。"""
     if percentage <= 0:
         return 0
-    for level in range(6, 0, -1):
-        if percentage >= LEVEL_TO_PERCENT[level]:
-            return level
-    return 1
+    raw = percentage_to_ranged_value(SPEED_RANGE, percentage)
+    return max(SPEED_RANGE[0], min(SPEED_RANGE[1], round(raw)))
 
 
 def _percentage_from_level(level: int) -> int:
-    if 0 <= level <= 6:
-        return LEVEL_TO_PERCENT[level]
+    """将 1..6 档映射到 HA 标准百分比（17 / 33 / 50 / 67 / 83 / 100）。"""
+    if SPEED_RANGE[0] <= level <= SPEED_RANGE[1]:
+        return ranged_value_to_percentage(SPEED_RANGE, level)
     return 0
+
+
+def format_fresh_air_gear(is_on: bool, level_raw: Any) -> str:
+    """返回直观中文档位文字：关闭 / 自动 / 1档..6档。"""
+    if not is_on:
+        return "关闭"
+    try:
+        lvl = int(level_raw) if level_raw is not None else 0
+    except (TypeError, ValueError):
+        lvl = 0
+    if lvl == NEWWIND_AUTO_RAW:
+        return "自动"
+    if SPEED_RANGE[0] <= lvl <= SPEED_RANGE[1]:
+        return f"{lvl}档"
+    return "未知"
 
 
 async def async_setup_entry(
@@ -100,11 +119,11 @@ async def async_setup_entry(
 
 
 class HabitatFan(HabitatAvailabilityMixin, FanEntity):
-    """主面板新风送风：0-6 档 + 自动，对应 HA 风扇的 percentage 与 preset_mode。"""
+    """主面板新风送风：0-6 档 + 自动/手动预设，对应 HA 风扇的 percentage 与 preset_mode。"""
 
     _attr_translation_key = "fresh_air"
-    _attr_preset_modes = [NEWWIND_PRESET_AUTO]
-    _attr_speed_count = 6
+    _attr_preset_modes = [NEWWIND_PRESET_AUTO, NEWWIND_PRESET_MANUAL]
+    _attr_speed_count = int_states_in_range(SPEED_RANGE)
     _attr_supported_features = (
         FanEntityFeature.SET_SPEED
         | FanEntityFeature.PRESET_MODE
@@ -137,6 +156,8 @@ class HabitatFan(HabitatAvailabilityMixin, FanEntity):
         self._suggested_area = suggested_area
         self._control_router = control_router
         self._refresher = refresher
+        self._current_gear_num: int | None = None
+        self._last_manual_gear: int = 2
         self._update_state()
 
     def _get_api(self) -> HabitatAPI:
@@ -154,28 +175,39 @@ class HabitatFan(HabitatAvailabilityMixin, FanEntity):
         dev_attrs = self._device_data.get("dev_attrs", [])
         state_raw = get_attr_value(dev_attrs, "newWindState")
         level_raw = get_attr_value(dev_attrs, "newWind11Fanlevel")
-        mode_raw = get_attr_value(dev_attrs, "newWindMode")
         try:
-            if state_raw is not None and int(state_raw) == 0:
-                self._attr_percentage = 0
-                self._attr_preset_mode = None
-                self._attr_is_on = False
-                return
             level = int(level_raw) if level_raw is not None else 0
-            is_auto = int(mode_raw) == 2 if mode_raw is not None else False
-            if level == NEWWIND_AUTO_RAW or (level == 0 and is_auto):
-                self._attr_percentage = None
-                self._attr_preset_mode = NEWWIND_PRESET_AUTO
-                self._attr_is_on = True
-            elif 1 <= level <= 6:
-                self._attr_percentage = _percentage_from_level(level)
-                self._attr_preset_mode = None
-                self._attr_is_on = True
-            else:
-                self._attr_percentage = 0
-                self._attr_preset_mode = None
-                self._attr_is_on = False
         except (TypeError, ValueError):
+            level = 0
+
+        if SPEED_RANGE[0] <= level <= SPEED_RANGE[1]:
+            self._last_manual_gear = level
+            self._current_gear_num = level
+        elif level == NEWWIND_AUTO_RAW:
+            self._current_gear_num = NEWWIND_AUTO_RAW
+        else:
+            self._current_gear_num = None
+
+        try:
+            is_on = True if state_raw is None else (int(state_raw) != 0)
+        except (TypeError, ValueError):
+            is_on = False
+
+        if not is_on:
+            self._attr_percentage = 0
+            self._attr_preset_mode = None
+            self._attr_is_on = False
+            return
+
+        if level == NEWWIND_AUTO_RAW:
+            self._attr_percentage = None
+            self._attr_preset_mode = NEWWIND_PRESET_AUTO
+            self._attr_is_on = True
+        elif SPEED_RANGE[0] <= level <= SPEED_RANGE[1]:
+            self._attr_percentage = _percentage_from_level(level)
+            self._attr_preset_mode = NEWWIND_PRESET_MANUAL
+            self._attr_is_on = True
+        else:
             self._attr_percentage = 0
             self._attr_preset_mode = None
             self._attr_is_on = False
@@ -195,6 +227,22 @@ class HabitatFan(HabitatAvailabilityMixin, FanEntity):
         return "新风送风"
 
     @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """附加可读档位信息，方便仪表盘模板与自动化直接读取。"""
+        is_on = bool(self._attr_is_on)
+        gear_text = format_fresh_air_gear(is_on, self._current_gear_num)
+        gear_num = (
+            self._current_gear_num
+            if is_on and self._current_gear_num in range(SPEED_RANGE[0], SPEED_RANGE[1] + 1)
+            else None
+        )
+        return {
+            "gear": gear_text,
+            "gear_level": gear_num,
+            "is_auto": bool(is_on and self._attr_preset_mode == NEWWIND_PRESET_AUTO),
+        }
+
+    @property
     def device_info(self) -> DeviceInfo:
         return DeviceInfo(
             identifiers={(DOMAIN, self._device_uid)},
@@ -211,13 +259,13 @@ class HabitatFan(HabitatAvailabilityMixin, FanEntity):
         preset_mode: str | None = None,
         **kwargs: Any,
     ) -> None:
-        if preset_mode == NEWWIND_PRESET_AUTO:
-            await self.async_set_preset_mode(NEWWIND_PRESET_AUTO)
+        if preset_mode is not None:
+            await self.async_set_preset_mode(preset_mode)
             return
         if percentage is not None and percentage > 0:
             await self.async_set_percentage(percentage)
             return
-        # 无参数开机：直接打开新风（保持原有档位或置 1 档）
+        # 无参数开机：仅打开 newWindState=1，保留面板原档位（自动或上次手动档）
         if self._control_router is not None:
             ok = await self._control_router.async_set_fan_state(self._device_uid, True)
         else:
@@ -230,8 +278,15 @@ class HabitatFan(HabitatAvailabilityMixin, FanEntity):
             self.async_write_ha_state()
             return
         self._attr_is_on = True
-        if not self._attr_percentage and not self._attr_preset_mode:
-            self._attr_percentage = LEVEL_TO_PERCENT[1]
+        if self._current_gear_num == NEWWIND_AUTO_RAW:
+            self._attr_preset_mode = NEWWIND_PRESET_AUTO
+            self._attr_percentage = None
+        elif self._current_gear_num in range(SPEED_RANGE[0], SPEED_RANGE[1] + 1):
+            self._attr_preset_mode = NEWWIND_PRESET_MANUAL
+            self._attr_percentage = _percentage_from_level(self._current_gear_num)
+        else:
+            self._attr_preset_mode = NEWWIND_PRESET_MANUAL
+            self._attr_percentage = _percentage_from_level(self._last_manual_gear)
         self.async_write_ha_state()
         self._schedule_refresh()
 
@@ -255,18 +310,16 @@ class HabitatFan(HabitatAvailabilityMixin, FanEntity):
 
     async def async_set_percentage(self, percentage: int) -> None:
         level = _level_from_percentage(percentage)
+        if level == 0:
+            await self.async_turn_off()
+            return
         if self._control_router is not None:
             ok = await self._control_router.async_set_fan_speed(self._device_uid, level)
         else:
-            if level == 0:
-                ok = await self._get_api().set_device_attribute(
-                    self._device_uid, "newWindState", 0
-                )
-            else:
-                await self._get_api().set_device_attribute(
-                    self._device_uid, "newWindState", 1
-                )
-                ok = await self._get_api().set_device_attribute(
+            api = self._get_api()
+            ok = await api.set_device_attribute(self._device_uid, "newWindState", 1)
+            if ok:
+                ok = await api.set_device_attribute(
                     self._device_uid, "newWind11Fanlevel", level
                 )
         if not ok:
@@ -274,34 +327,61 @@ class HabitatFan(HabitatAvailabilityMixin, FanEntity):
             self._refresh_device_data()
             self.async_write_ha_state()
             return
-        self._attr_percentage = percentage if percentage > 0 else 0
-        self._attr_preset_mode = None
-        self._attr_is_on = level > 0
+        self._last_manual_gear = level
+        self._current_gear_num = level
+        self._attr_percentage = _percentage_from_level(level)
+        self._attr_preset_mode = NEWWIND_PRESET_MANUAL
+        self._attr_is_on = True
         self.async_write_ha_state()
         self._schedule_refresh()
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
-        if preset_mode != NEWWIND_PRESET_AUTO:
+        if preset_mode not in (NEWWIND_PRESET_AUTO, NEWWIND_PRESET_MANUAL):
             return
+        if preset_mode == NEWWIND_PRESET_AUTO:
+            if self._control_router is not None:
+                ok = await self._control_router.async_set_fan_speed(
+                    self._device_uid, 0, auto=True
+                )
+            else:
+                api = self._get_api()
+                ok = await api.set_device_attribute(self._device_uid, "newWindState", 1)
+                if ok:
+                    ok = await api.set_device_attribute(
+                        self._device_uid, "newWind11Fanlevel", NEWWIND_AUTO_RAW
+                    )
+            if not ok:
+                await self._coordinator.async_request_refresh()
+                self._refresh_device_data()
+                self.async_write_ha_state()
+                return
+            self._current_gear_num = NEWWIND_AUTO_RAW
+            self._attr_percentage = None
+            self._attr_preset_mode = NEWWIND_PRESET_AUTO
+            self._attr_is_on = True
+            self.async_write_ha_state()
+            self._schedule_refresh()
+            return
+
+        # 切到「手动」预设：退出自动挡，切到最近使用的手动档（默认 2 档）
+        gear = self._last_manual_gear if SPEED_RANGE[0] <= self._last_manual_gear <= SPEED_RANGE[1] else 2
         if self._control_router is not None:
-            ok = await self._control_router.async_set_fan_speed(
-                self._device_uid, 0, auto=True
-            )
+            ok = await self._control_router.async_set_fan_speed(self._device_uid, gear)
         else:
             api = self._get_api()
-            await api.set_device_attribute(self._device_uid, "newWindState", 1)
-            ok = await api.set_device_attribute(
-                self._device_uid, "newWind11Fanlevel", NEWWIND_AUTO_RAW
-            )
+            ok = await api.set_device_attribute(self._device_uid, "newWindState", 1)
             if ok:
-                await api.set_device_attribute(self._device_uid, "newWindMode", 2)
+                ok = await api.set_device_attribute(
+                    self._device_uid, "newWind11Fanlevel", gear
+                )
         if not ok:
             await self._coordinator.async_request_refresh()
             self._refresh_device_data()
             self.async_write_ha_state()
             return
-        self._attr_percentage = None
-        self._attr_preset_mode = NEWWIND_PRESET_AUTO
+        self._current_gear_num = gear
+        self._attr_percentage = _percentage_from_level(gear)
+        self._attr_preset_mode = NEWWIND_PRESET_MANUAL
         self._attr_is_on = True
         self.async_write_ha_state()
         self._schedule_refresh()

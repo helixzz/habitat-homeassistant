@@ -2,7 +2,15 @@
   "entity": {
     "fan": {
       "fresh_air": {
-        "name": "新风送风"
+        "name": "新风送风",
+        "state_attributes": {
+          "preset_mode": {
+            "state": {
+              "auto": "自动",
+              "manual": "手动"
+            }
+          }
+        }
       }
     }
   },

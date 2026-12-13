@@ -1,12 +1,6 @@
-"""Select platform for 栖息地智能家庭 — 窗帘电机方向 (curtainDir)。
+"""Select platform for 栖息地智能家庭 — 窗帘电机方向 (curtainDir) 与主面板新风档位选择器。"""
 
-栖息地 App 未暴露窗帘方向设置，但网关本地 API 的 `curtainDir` 属性即为该参数：
-写入 0=正常、1=反向；写入后电机会重新校准行程（方向有变化时通常会整程运行一次）。
-
-注意：**网关不持久化该值**（它只把命令转发给电机，不写数据库），所以方向可能在
-网关重启或云端同步后被重置。为了让方向「存得住」，本实体会把期望值记进
-config entry options，并由 `__init__.py` 的看护逻辑在网关重连/集成启动时自动补发。
-"""
+from __future__ import annotations
 
 import asyncio
 import logging
@@ -27,8 +21,10 @@ from .const import (
     CURTAIN_DIR_NORMAL,
     CURTAIN_DIR_REVERSED,
     DOMAIN,
+    PANEL_5IN1_MODELS,
 )
-from .helpers import HabitatAvailabilityMixin, get_attr_value
+from .control import HabitatControlRouter
+from .helpers import DebouncedRefresher, HabitatAvailabilityMixin, get_attr_value, is_main_panel
 from .metadata import resolve_device_area, resolve_device_name
 
 _LOGGER = logging.getLogger(__name__)
@@ -38,23 +34,39 @@ OPTION_NORMAL = "正常"
 OPTION_REVERSED = "反向"
 OPTIONS = [OPTION_UNMANAGED, OPTION_NORMAL, OPTION_REVERSED]
 
+FRESH_AIR_GEAR_OFF = "关闭"
+FRESH_AIR_GEAR_AUTO = "自动"
+FRESH_AIR_GEAR_OPTIONS = [
+    FRESH_AIR_GEAR_OFF,
+    FRESH_AIR_GEAR_AUTO,
+    "1档",
+    "2档",
+    "3档",
+    "4档",
+    "5档",
+    "6档",
+]
+_FRESH_AIR_AUTO_RAW = 11
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
     config_entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """为支持 curtainDir 的窗帘创建方向选择实体。"""
+    """为窗帘创建「窗帘方向」选择器，并为主五合一面板创建直观的新风档位选择器。"""
     data = hass.data[DOMAIN][config_entry.entry_id]
     apis_by_uid: dict = data.get("apis_by_uid") or {}
     primary_uid = data.get("primary_uid", "")
     default_api: HabitatAPI = data["api"]
     coordinator: DataUpdateCoordinator = data["coordinator"]
     gateway_identifier: str = data["gateway_identifier"]
+    control_router: HabitatControlRouter | None = data.get("control_router")
+    refresher: DebouncedRefresher | None = data.get("debounced_refresher")
     metadata = data.get("cloud_metadata") or {}
     devices = coordinator.data or []
 
-    entities = []
+    entities: list[SelectEntity] = []
     seen_uids: set[str] = set()
     for device in devices:
         model = device.get("model", "")
@@ -64,12 +76,6 @@ async def async_setup_entry(
         seen_uids.add(device_uid)
         dev_attrs = device.get("dev_attrs", [])
 
-        if model not in COVER_MODELS:
-            continue
-        # 仅当网关为该型号提供了方向参数时才创建实体
-        if get_attr_value(dev_attrs, CURTAIN_DIR_ATTR) is None:
-            continue
-
         gw_name = device_uid
         for attr in dev_attrs:
             if attr.get("name") == "devName":
@@ -78,20 +84,41 @@ async def async_setup_entry(
 
         name = resolve_device_name(metadata, device_uid, gw_name)
         suggested_area = resolve_device_area(metadata, device_uid)
-        entities.append(
-            HabitatCurtainDirection(
-                config_entry,
-                apis_by_uid,
-                primary_uid,
-                default_api,
-                coordinator,
-                gateway_identifier,
-                device_uid,
-                name,
-                device,
-                suggested_area=suggested_area,
+
+        # 1) 窗帘方向选择
+        if model in COVER_MODELS and get_attr_value(dev_attrs, CURTAIN_DIR_ATTR) is not None:
+            entities.append(
+                HabitatCurtainDirection(
+                    config_entry,
+                    apis_by_uid,
+                    primary_uid,
+                    default_api,
+                    coordinator,
+                    gateway_identifier,
+                    device_uid,
+                    name,
+                    device,
+                    suggested_area=suggested_area,
+                )
             )
-        )
+
+        # 2) 主五合一面板：直观新风档位选择器（关闭 / 自动 / 1档~6档）
+        if model in PANEL_5IN1_MODELS and is_main_panel(dev_attrs):
+            entities.append(
+                HabitatFreshAirGearSelect(
+                    apis_by_uid,
+                    primary_uid,
+                    default_api,
+                    coordinator,
+                    gateway_identifier,
+                    device_uid,
+                    name,
+                    device,
+                    suggested_area=suggested_area,
+                    control_router=control_router,
+                    refresher=refresher,
+                )
+            )
 
     async_add_entities(entities)
 
@@ -257,3 +284,143 @@ class HabitatCurtainDirection(HabitatAvailabilityMixin, SelectEntity, RestoreEnt
             await asyncio.sleep(5.0)
             await self._coordinator.async_request_refresh()
         self.async_write_ha_state()
+
+
+class HabitatFreshAirGearSelect(HabitatAvailabilityMixin, SelectEntity):
+    """主五合一面板新风档位直选：关闭 / 自动 / 1档..6档，仪表盘直接显示当前文字档位。"""
+
+    _attr_options = FRESH_AIR_GEAR_OPTIONS
+    _attr_icon = "mdi:air-filter"
+    _attr_entity_registry_visible_default = True
+
+    def __init__(
+        self,
+        apis_by_uid: dict,
+        primary_uid: str,
+        default_api: HabitatAPI,
+        coordinator: DataUpdateCoordinator,
+        gateway_identifier: str,
+        device_uid: str,
+        device_name: str,
+        device_data: dict,
+        suggested_area: str | None = None,
+        control_router: HabitatControlRouter | None = None,
+        refresher: DebouncedRefresher | None = None,
+    ) -> None:
+        self._apis_by_uid = apis_by_uid or {}
+        self._primary_uid = primary_uid
+        self._default_api = default_api
+        self._coordinator = coordinator
+        self._gateway_identifier = gateway_identifier
+        self._device_uid = device_uid
+        self._device_name = device_name
+        self._device_data = device_data
+        self._suggested_area = suggested_area
+        self._control_router = control_router
+        self._refresher = refresher
+        self._attr_current_option: str | None = FRESH_AIR_GEAR_OFF
+        self._update_state()
+
+    def _get_api(self) -> HabitatAPI:
+        for device in self._coordinator.data or []:
+            if device.get("deviceUid") == self._device_uid:
+                child_uid = device.get("childGatewayId") or self._primary_uid
+                return (
+                    self._apis_by_uid.get(child_uid)
+                    or self._apis_by_uid.get(self._primary_uid)
+                    or self._default_api
+                )
+        return self._default_api
+
+    def _update_state(self) -> None:
+        dev_attrs = self._device_data.get("dev_attrs", [])
+        state_raw = get_attr_value(dev_attrs, "newWindState")
+        level_raw = get_attr_value(dev_attrs, "newWind11Fanlevel")
+        try:
+            if state_raw is not None and int(state_raw) == 0:
+                self._attr_current_option = FRESH_AIR_GEAR_OFF
+                return
+            level = int(level_raw) if level_raw is not None else 0
+            if level == _FRESH_AIR_AUTO_RAW:
+                self._attr_current_option = FRESH_AIR_GEAR_AUTO
+            elif 1 <= level <= 6:
+                self._attr_current_option = f"{level}档"
+            else:
+                self._attr_current_option = FRESH_AIR_GEAR_OFF
+        except (TypeError, ValueError):
+            self._attr_current_option = FRESH_AIR_GEAR_OFF
+
+    @property
+    def unique_id(self) -> str:
+        return f"habitat_fresh_air_gear_{self._device_uid}"
+
+    @property
+    def name(self) -> str:
+        return "新风档位"
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._device_uid)},
+            name=self._device_name,
+            manufacturer="栖息地",
+            model="五合一面板",
+            suggested_area=self._suggested_area,
+            via_device=(DOMAIN, self._gateway_identifier),
+        )
+
+    def _schedule_refresh(self) -> None:
+        if self._refresher is not None:
+            self._refresher.schedule(3.0)
+        elif self._coordinator is not None:
+            self.hass.async_create_task(self._coordinator.async_request_refresh())
+
+    async def async_select_option(self, option: str) -> None:
+        """直接切换新风到 关闭 / 自动 / 1档..6档。"""
+        if option not in FRESH_AIR_GEAR_OPTIONS:
+            return
+
+        if option == FRESH_AIR_GEAR_OFF:
+            if self._control_router is not None:
+                ok = await self._control_router.async_set_fan_state(self._device_uid, False)
+            else:
+                ok = await self._get_api().set_device_attribute(
+                    self._device_uid, "newWindState", 0
+                )
+        elif option == FRESH_AIR_GEAR_AUTO:
+            if self._control_router is not None:
+                ok = await self._control_router.async_set_fan_speed(
+                    self._device_uid, 0, auto=True
+                )
+            else:
+                api = self._get_api()
+                ok = await api.set_device_attribute(self._device_uid, "newWindState", 1)
+                if ok:
+                    ok = await api.set_device_attribute(
+                        self._device_uid, "newWind11Fanlevel", _FRESH_AIR_AUTO_RAW
+                    )
+        else:
+            gear = int(option.rstrip("档"))
+            if self._control_router is not None:
+                ok = await self._control_router.async_set_fan_speed(self._device_uid, gear)
+            else:
+                api = self._get_api()
+                ok = await api.set_device_attribute(self._device_uid, "newWindState", 1)
+                if ok:
+                    ok = await api.set_device_attribute(
+                        self._device_uid, "newWind11Fanlevel", gear
+                    )
+
+        if not ok:
+            await self._coordinator.async_request_refresh()
+            for device in self._coordinator.data or []:
+                if device.get("deviceUid") == self._device_uid:
+                    self._device_data = device
+                    self._update_state()
+                    break
+            self.async_write_ha_state()
+            return
+
+        self._attr_current_option = option
+        self.async_write_ha_state()
+        self._schedule_refresh()
